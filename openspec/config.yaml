@@ -1,0 +1,35 @@
+schema: spec-driven
+
+context: |
+  Проект: синтетический розничный кредитный портфель (потребкредиты, РФ, 2010–2015)
+  и риск-аналитика поверх него. Конечная цель — модуль 3: NCL / Cost of Risk.
+
+  Модули:
+  - Модуль 1 (выдачи): credit_simulation/src/main.py, generators/ → таблица loan_issue.
+  - Модуль 2 (операционный факт): credit_simulation/src/module2_simulator.py → credit_fact_history.
+  - Аналитика: credit_simulation/src/analysis_risk_module2.py, analysis_monthly.py.
+  - Дашборд Dash (порт 8050), лендинг (8000), AI-агент на LangChain + Streamlit (8501).
+
+  Стек: Python 3.11, pandas, SQLAlchemy 2, SQLite (credit_sim.db в корне), Dash/Plotly,
+  Streamlit, LangChain 0.1, Pydantic v1, pytest. Денежные расчёты модуля 2 — Decimal.
+  Конфиг: credit_simulation/config/config.toml; справочники — JSON там же; DDL — sql/.
+
+  Домен: DPD-бакеты "0", "1-30", "31-60", "61-90", "90+"; MOB; intent-бакет (намерение
+  заёмщика из матрицы миграций) и fact-бакет (по возрасту старейшей просрочки); cure;
+  дефолт = попадание в 90+; PAR30/60/90 по балансу; прокси стадий IFRS9.
+
+  Исторические ТЗ: docs/requirements/. Источник правды о поведении — openspec/specs.
+
+  Язык артефактов — русский. Служебные ключевые слова OpenSpec (Requirement, Scenario,
+  WHEN/THEN, SHALL/MUST, ADDED/MODIFIED/REMOVED) — на английском, как требует формат.
+
+rules:
+  proposal:
+    - Указывать номер GitHub issue, который закрывает change.
+    - Если change влияет на данные для NCL (балансы, дефолты, recovery) — сказать об этом явно.
+  specs:
+    - Каждое требование содержит SHALL или MUST и хотя бы один Scenario.
+    - Сценарии проверяемы на данных: указывать конкретные значения, бакеты, месяцы.
+  tasks:
+    - В каждом change есть задача на тест или проверку на сгенерированных данных.
+    - Задачи, меняющие модуль 1 или 2, включают перегенерацию credit_sim.db и сверку ключевых метрик до и после.
