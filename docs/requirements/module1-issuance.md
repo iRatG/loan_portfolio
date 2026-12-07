@@ -1,3 +1,5 @@
+> **Исторический источник требований.** Источник правды о поведении системы — [`openspec/specs/`](../../openspec/specs/). Расхождения ТЗ и реализации разобраны в `design.md` соответствующих changes в [`openspec/changes/`](../../openspec/changes/).
+
 # ТЕХНИЧЕСКОЕ ЗАДАНИЕ
 
 ## МОДУЛЬ 1: «ГЕНЕРАЦИЯ КРЕДИТНЫХ ВЫДАЧ» (Credit Issuance Generation Module)
