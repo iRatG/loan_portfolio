@@ -1,0 +1,10 @@
+{
+  "driver": "rate_cbr",
+  "horizon_months": 12,
+  "multiplier_bounds": [0.25, 4.0],
+  "scenarios": [
+    {"name": "base", "weight": 0.6, "rate_cbr_shift": 0.0},
+    {"name": "negative", "weight": 0.3, "rate_cbr_shift": 5.0},
+    {"name": "positive", "weight": 0.1, "rate_cbr_shift": -2.0}
+  ]
+}
