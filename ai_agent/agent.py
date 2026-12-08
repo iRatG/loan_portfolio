@@ -87,7 +87,8 @@ class CreditSimulationAgent:
       'discounted' | 'window_start' | 'window_end' | 'pd12_seg' | 'pd_lifetime_seg' | 'min_segment_obs'),
       key (бакет '0'/'1-30'/'31-60'/'61-90', сегмент 'бакет|группа MOB' вида '0|13-24' для *_seg, месяц j после
       дефолта, 'all' или месяц окна), value, observations. Если NCL считался с прогнозной поправкой, есть ещё строки
-      'fl_beta' (чувствительность PD к ставке ЦБ, key = 'rate_cbr'), 'fl_z_mean', 'fl_z_range', 'fl_horizon', 'fl_bounds'
+      'fl_beta' (чувствительность PD к ставке ЦБ после сжатия, key = 'rate_cbr'), 'fl_beta_raw' (оценка до сжатия),
+      'fl_beta_se' (её стандартная ошибка), 'fl_beta_prior' (key 'mean'/'sd'), 'fl_z_mean', 'fl_z_range', 'fl_horizon', 'fl_bounds'
       (key 'low'/'high'), 'fl_weight' и 'fl_shift' (key = имя сценария: 'base', 'negative', 'positive')
 
     ## Определения метрик

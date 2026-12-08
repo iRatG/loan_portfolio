@@ -224,8 +224,41 @@ def forward_average(z: pd.Series, horizon: int) -> pd.Series:
     return z.rolling(horizon).mean().shift(-horizon)
 
 
-def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: pd.Series,
-                               start_mi: int, end_mi: int, horizon: int = 12) -> Tuple[float, float, int]:
+def wls_beta(a: np.ndarray, e: np.ndarray, zf: np.ndarray, lags: int) -> Tuple[float, float, float]:
+    """Взвешенная МНК-оценка β в log(a / e) = c + β·(zf − z̄) и её стандартная ошибка (Ньюи–Уэст).
+
+    Месяцы — в хронологическом порядке. Исходы соседних месяцев перекрываются (окна дефолтов
+    по 12 месяцев), поэтому остатки автокоррелированы: ошибка считается с ``lags`` лагами и весами
+    Бартлетта. Веса — e. Возвращает (β, se, z̄); при < 3 месяцах или нулевом разбросе фактора — (0, 0, z̄).
+    """
+    a, e, zf = (np.asarray(v, dtype=float) for v in (a, e, zf))
+    w = e / e.sum()
+    zbar = float(np.sum(w * zf))
+    x = zf - zbar
+    y = np.log(a / e)
+    sxx = float(np.sum(w * x * x))
+    if len(a) < 3 or sxx <= 1e-12:
+        return 0.0, 0.0, zbar
+    ybar = float(np.sum(w * y))
+    beta = float(np.sum(w * x * (y - ybar)) / sxx)
+    u = w * x * (y - ybar - beta * x)
+    s = float(np.sum(u * u))
+    for lag in range(1, min(lags, len(u) - 1) + 1):
+        s += 2.0 * (1.0 - lag / (lags + 1.0)) * float(np.sum(u[lag:] * u[:-lag]))
+    return beta, float(np.sqrt(max(s, 0.0)) / sxx), zbar
+
+
+def shrink_beta(beta: float, se: float, prior_mean: float, prior_sd: Optional[float]) -> float:
+    """Апостериорное среднее β при нормальном априорном N(β₀, τ²): β₀ + (β̂ − β₀)·τ² / (τ² + se²)."""
+    if prior_sd is None:
+        return float(beta)
+    tau2 = float(prior_sd) ** 2
+    return float(prior_mean + (beta - prior_mean) * tau2 / (tau2 + float(se) ** 2))
+
+
+def macro_regression(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: pd.Series,
+                     start_mi: int, end_mi: int, horizon: int = 12) -> Tuple[float, float, float, int]:
+    """(β, se, z̄, число месяцев) регрессии log(факт / TTC-прогноз) на средний фактор вперёд."""
     """Чувствительность β дефолтов к макро: WLS log(факт / TTC-прогноз) месяца t на среднее фактора за t+1 … t+h.
 
     Факт — число активных кредитов месяца t с первым дефолтом в t+1 … t+12; прогноз — Σ PD12 TTC
@@ -243,26 +276,30 @@ def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z:
     g["zf"] = forward_average(z, horizon).reindex(g.index)
     g = g[(g["a"] > 0) & (g["e"] > 0) & g["zf"].notna()]
     if g.empty:
-        return 0.0, float(z.mean()), 0
-    w = g["e"].to_numpy(float)
-    zbar = float(np.average(g["zf"], weights=w))
-    x = g["zf"].to_numpy(float) - zbar
-    y = np.log(g["a"].to_numpy(float) / g["e"].to_numpy(float))
-    sxx = float(np.sum(w * x * x))
-    if len(g) < 3 or sxx <= 1e-12:
-        return 0.0, zbar, int(len(g))
-    beta = float(np.sum(w * x * (y - np.average(y, weights=w))) / sxx)
-    return beta, zbar, int(len(g))
+        return 0.0, 0.0, float(z.mean()), 0
+    g = g.sort_index()
+    beta, se, zbar = wls_beta(g["a"].to_numpy(), g["e"].to_numpy(), g["zf"].to_numpy(), lags=horizon - 1)
+    return beta, se, zbar, int(len(g))
+
+
+def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: pd.Series,
+                               start_mi: int, end_mi: int, horizon: int = 12) -> Tuple[float, float, int]:
+    """Чувствительность β без сжатия: (β, z̄, число месяцев); см. ``macro_regression``."""
+    beta, _, zbar, n = macro_regression(df, fd, pd12, z, start_mi, end_mi, horizon)
+    return beta, zbar, n
 
 
 def forward_looking_settings(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: pd.Series,
                              sc: ScenarioSettings, start_mi: int, end_mi: int) -> Dict[str, Any]:
-    beta, zbar, n = estimate_macro_sensitivity(df, fd, pd12, z, start_mi, end_mi, sc.horizon_months)
+    beta_raw, se, zbar, n = macro_regression(df, fd, pd12, z, start_mi, end_mi, sc.horizon_months)
+    beta = shrink_beta(beta_raw, se, sc.beta_prior_mean, sc.beta_prior_sd)
     zf = forward_average(z, sc.horizon_months)
     zf = zf[(zf.index >= start_mi) & (zf.index <= end_mi)].dropna()
     z_range = float(zf.max() - zf.min()) if not zf.empty else 0.0  # узкий размах — β оценена ненадёжно
     return {"driver": sc.driver, "horizon_months": sc.horizon_months, "beta": beta, "z_mean": zbar,
-            "z_range": z_range,
+            "z_range": z_range, "beta_raw": beta_raw, "beta_se": se,
+            "beta_prior_mean": float(sc.beta_prior_mean),
+            "beta_prior_sd": None if sc.beta_prior_sd is None else float(sc.beta_prior_sd),
             "months": n, "multiplier_bounds": [float(b) for b in sc.multiplier_bounds],
             "scenarios": [s.model_dump() for s in sc.scenarios]}
 
@@ -493,6 +530,8 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     g["actual_to_predicted_fl"] = g["actual_defaults"] / g["predicted_defaults_fl"].where(g["predicted_defaults_fl"] > 0)
     g["fl_beta"] = fl.get("beta", np.nan)
     g["fl_z_range"] = fl.get("z_range", np.nan)
+    g["fl_beta_raw"] = fl.get("beta_raw", np.nan)
+    g["fl_beta_se"] = fl.get("beta_se", np.nan)
     g["fl_multiplier"] = weighted_multiplier(z_t, fl) if fl else np.nan
     g["lgd_out_of_sample"] = oos.lgd
     g["lgd_in_sample"] = full.lgd
@@ -502,7 +541,8 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     return g[["asof", "bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults",
               "actual_defaults", "actual_default_rate", "actual_to_predicted", "predicted_default_ead",
               "actual_default_ead", "actual_to_predicted_ead", "lgd_out_of_sample", "lgd_in_sample", "pd_window",
-              "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_z_range", "fl_multiplier"]]
+              "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_beta_raw", "fl_beta_se", "fl_z_range",
+              "fl_multiplier"]]
 
 
 # ----------------------------------------------------------------------------
@@ -526,9 +566,14 @@ def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
     if fl:
         rows += [("fl_beta", fl["driver"], fl["beta"], fl["months"]), ("fl_z_mean", fl["driver"], fl["z_mean"], None),
                  ("fl_z_range", fl["driver"], fl.get("z_range", 0.0), None),
+                 ("fl_beta_raw", fl["driver"], fl.get("beta_raw", fl["beta"]), None),
+                 ("fl_beta_se", fl["driver"], fl.get("beta_se", 0.0), None),
+                 ("fl_beta_prior", "mean", fl.get("beta_prior_mean", 0.0), None),
                  ("fl_horizon", "all", float(fl["horizon_months"]), None),
                  ("fl_bounds", "low", fl["multiplier_bounds"][0], None),
                  ("fl_bounds", "high", fl["multiplier_bounds"][1], None)]
+        if fl.get("beta_prior_sd") is not None:
+            rows.append(("fl_beta_prior", "sd", fl["beta_prior_sd"], None))
         for sc in fl["scenarios"]:
             rows += [("fl_weight", sc["name"], sc["weight"], None), ("fl_shift", sc["name"], sc["rate_cbr_shift"], None)]
     return pd.DataFrame(rows, columns=["parameter", "key", "value", "observations"])
@@ -546,10 +591,16 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
     beta = by_key("fl_beta")
     if not beta.empty:
         weights, shifts, bounds = by_key("fl_weight"), by_key("fl_shift"), by_key("fl_bounds")
+        raw, se, prior = by_key("fl_beta_raw"), by_key("fl_beta_se"), by_key("fl_beta_prior")
         fl = {"driver": str(beta.index[0]), "horizon_months": int(by_key("fl_horizon")["value"].iloc[0]),
               "beta": float(beta["value"].iloc[0]), "z_mean": float(by_key("fl_z_mean")["value"].iloc[0]),
               "z_range": float(by_key("fl_z_range")["value"].iloc[0]) if not by_key("fl_z_range").empty else 0.0,
               "months": int(beta["observations"].iloc[0]),
+              # без строк сжатия (база до #36) — β без сжатия
+              "beta_raw": float(raw["value"].iloc[0]) if not raw.empty else float(beta["value"].iloc[0]),
+              "beta_se": float(se["value"].iloc[0]) if not se.empty else 0.0,
+              "beta_prior_mean": float(prior.at["mean", "value"]) if "mean" in prior.index else 0.0,
+              "beta_prior_sd": float(prior.at["sd", "value"]) if "sd" in prior.index else None,
               "multiplier_bounds": [float(bounds.at["low", "value"]), float(bounds.at["high", "value"])],
               "scenarios": [{"name": str(n), "weight": float(weights.at[n, "value"]),
                              "rate_cbr_shift": float(shifts.at[n, "value"])} for n in weights.index]}
@@ -645,7 +696,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     if p.forward_looking:
         fl = p.forward_looking
         z_end = float(load_macro_series(fl["driver"]).get(ym_index(args.end), fl["z_mean"]))
-        print(f"Прогнозная поправка: beta = {fl['beta']:.4f} на 1 п.п. {fl['driver']} (по {fl['months']} мес.), "
+        print(f"Прогнозная поправка: beta = {fl['beta']:.4f} на 1 п.п. {fl['driver']} (по {fl['months']} мес.; "
+              f"оценка {fl.get('beta_raw', fl['beta']):.4f} ± {fl.get('beta_se', 0.0):.4f}, сжатие к "
+              f"{fl.get('beta_prior_mean', 0.0):g} с τ = {fl.get('beta_prior_sd')}), "
               f"средний фактор {fl['z_mean']:.2f}, размах {fl.get('z_range', 0.0):.2f} п.п.; множитель PD12 на {args.end}: {weighted_multiplier(z_end, fl):.3f}")
     cols = ["year", "cor", "ncl_rate", "coverage_end", "stage3_share_end", "new_defaults"]
     print(res["annual"][cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
@@ -666,7 +719,8 @@ def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace,
             "actual_to_predicted", "actual_to_predicted_ead"]
     if scenarios is not None:
         cols += ["predicted_defaults_fl", "actual_to_predicted_fl"]
-        print(f"Макропоправка: beta = {bt['fl_beta'].iloc[0]:.4f} (размах фактора {bt['fl_z_range'].iloc[0]:.2f} п.п.), множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
+        print(f"Макропоправка: beta = {bt['fl_beta'].iloc[0]:.4f} (оценка {bt['fl_beta_raw'].iloc[0]:.4f} "
+              f"± {bt['fl_beta_se'].iloc[0]:.4f}; размах фактора {bt['fl_z_range'].iloc[0]:.2f} п.п.), множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
     print(f"Backtest на {args.backtest}: PD по окну {bt['pd_window'].iloc[0]}, "
           f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%})")
     print(bt[cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
