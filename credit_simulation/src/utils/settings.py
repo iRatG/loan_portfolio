@@ -163,6 +163,44 @@ def load_recovery(path: Path) -> RecoverySettings:
     return RecoverySettings(**json.loads(path.read_text(encoding="utf-8")))
 
 
+class MacroScenario(BaseModel):
+    """Макросценарий прогнозного ECL: сдвиг ставки ЦБ к текущему уровню на горизонте прогноза."""
+
+    name: str
+    weight: float = Field(..., ge=0.0, le=1.0)
+    rate_cbr_shift: float = 0.0
+
+
+class ScenarioSettings(BaseModel):
+    """ncl_scenarios.json (спека ncl-cost-of-risk, требование «Прогнозный ECL»)."""
+
+    driver: Literal["rate_cbr"] = "rate_cbr"
+    horizon_months: int = Field(12, ge=1, le=60)
+    multiplier_bounds: Tuple[float, float] = (0.25, 4.0)
+    scenarios: List[MacroScenario]
+
+    @validator("scenarios")
+    def weights_sum_to_one(cls, v: List[MacroScenario]) -> List[MacroScenario]:
+        if not v:
+            raise ValueError("нужен хотя бы один сценарий")
+        if len({s.name for s in v}) != len(v):
+            raise ValueError("имена сценариев должны быть уникальны")
+        total = sum(s.weight for s in v)
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"сумма весов сценариев = {total}, должна быть 1")
+        return v
+
+    @validator("multiplier_bounds")
+    def bounds(cls, v: Tuple[float, float]) -> Tuple[float, float]:
+        if not 0 < v[0] <= 1.0 <= v[1]:
+            raise ValueError("multiplier_bounds: нужно 0 < нижняя ≤ 1 ≤ верхняя")
+        return v
+
+
+def load_ncl_scenarios(path: Path) -> ScenarioSettings:
+    return ScenarioSettings(**json.loads(path.read_text(encoding="utf-8")))
+
+
 def load_migration_matrix(path: Path) -> Dict[int, Dict[str, Dict[str, float]]]:
     """Прочитать матрицы миграций по годам и проверить, что строки — распределения."""
     raw = json.loads(path.read_text(encoding="utf-8"))["yearly"]
