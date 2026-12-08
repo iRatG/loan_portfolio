@@ -19,13 +19,16 @@ engine = create_engine("sqlite:///credit_sim.db", future=True)
 
 # ---------------------------------------------------------------------------
 # C1. Фактический FIFO-возраст просрочки против записанного DPD.
-# В базе хранится DPD после подъёма к границе итогового бакета, поэтому каждый 10-й кредит
-# моделируется заново, а fact-DPD перехватывается в вызове bucket_for_days до выбора бакета.
+# Модель политик (payment_model = policy): в базе хранится DPD после подъёма к границе итогового
+# бакета, поэтому каждый 10-й кредит моделируется заново, а fact-DPD перехватывается в вызове
+# bucket_for_days до выбора бакета. Модель взносов (installments): записанный DPD — сам FIFO-возраст,
+# перехватывать нечего; согласованность с деньгами проверяют B1, B2 и A1 в audit_sql.py.
 # ---------------------------------------------------------------------------
 loans = m2.load_loans(engine)[::10]
 ctx = m2.build_context(ROOT, "audit")
 _orig = m2.bucket_for_days
-_src, _first = inspect.getsourcelines(m2.simulate_loan)
+POLICY = ctx.payment_model == "policy"
+_src, _first = inspect.getsourcelines(m2._simulate_policy)
 FACT_LINE = _first + next(i for i, s in enumerate(_src) if "fact_bucket = bucket_for_days(dpd)" in s)
 
 
@@ -47,7 +50,11 @@ def simulate_with_fact(loan):
 
 recs = []
 for ln in loans:
-    rows, fact = simulate_with_fact(ln)
+    if POLICY:
+        rows, fact = simulate_with_fact(ln)
+    else:
+        rows = m2.simulate_loan(ln, ctx, m2.loan_rng(42, ln.loan_id))
+        fact = [r[4] for r in rows if r[17] not in ("recovery", "write_off", "early_repay")]
     i = 0
     for r in rows:  # r — кортеж в порядке m2.FACT_COLUMNS
         if r[17] in ("recovery", "write_off", "early_repay"):

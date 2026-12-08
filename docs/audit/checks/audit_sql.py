@@ -49,6 +49,13 @@ SELECT ROUND(SUM(h.interest_scheduled)/1e6,1) AS int_mob0_mln,
        ROUND(SUM(l.loan_amount)/1e9,1) AS issued_bn
 FROM credit_fact_history h JOIN loan_issue l ON l.loan_id=h.loan_id WHERE h.MOB=0""")
 
+q("A9b. Проценты первого взноса (MOB 1) против суммы × ставки × дней от выдачи до даты платежа / 365, млн ₽", """
+WITH x AS (SELECT h.interest_scheduled i, l.loan_amount * l.interest_rate / 100.0 / 365.0 *
+  (julianday(substr(h.period_month, 1, 8) || printf('%02d', MIN(CAST(substr(l.issue_date, 9, 2) AS INTEGER), 28)))
+   - julianday(l.issue_date)) e
+  FROM credit_fact_history h JOIN loan_issue l ON l.loan_id = h.loan_id WHERE h.MOB = 1 AND h.interest_scheduled > 0)
+SELECT ROUND(SUM(i)/1e6, 1), ROUND(SUM(e)/1e6, 1), ROUND(SUM(i)/SUM(e), 4), COUNT(*) FROM x""")
+
 q("A10. Просроченные строки с overdue_days ровно на нижней границе бакета", """
 SELECT DPD_bucket, SUM(overdue_days = CASE DPD_bucket WHEN '1-30' THEN 1 WHEN '31-60' THEN 31 WHEN '61-90' THEN 61 WHEN '90+' THEN 91 END), COUNT(*)
 FROM credit_fact_history WHERE status IN ('active','default') AND DPD_bucket<>'0' GROUP BY DPD_bucket""")
