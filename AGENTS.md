@@ -11,7 +11,7 @@
 - Поведение: `openspec/specs/<capability>/spec.md`. Перед изменением поведения прочитайте спеку capability: `openspec list --specs`, `openspec show <id> --type spec`.
 - Незавершённые изменения: `openspec/changes/`. Процесс — [CONTRIBUTING.md](CONTRIBUTING.md).
 - Решения, которые не стоит «чинить»: [docs/adr/](docs/adr/).
-- Математика расчётов: открытые замечания аудита — последний отчёт в [docs/audit/](docs/audit/); читать перед изменением методологии модулей 1–3. Повторный аудит — агент `math-auditor` (`.claude/agents/`).
+- Математика расчётов: открытые замечания аудита — [docs/audit/register.md](docs/audit/register.md); читать перед изменением методологии модулей 1–3. Изменение, закрывающее замечание, добавляет замер в его карточку. Повторный аудит — агент `math-auditor` (`.claude/agents/`).
 - Задачи: GitHub Issues, milestones M0–M3.
 
 ## Окружение
