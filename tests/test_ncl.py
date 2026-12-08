@@ -196,3 +196,59 @@ def test_dashboard_tab_reads_tables_or_computes(tmp_path):
         return next(c for c in children if type(c).__name__ == "DataTable" and c.columns[0]["id"] == "year").data
 
     assert annual_table(stored) == annual_table(computed)
+
+
+def backtest_rows():
+    """10 кредитов в "0" весь 2012 год; трое дефолтят в 2011 (для оценки PD), двое — в 2013."""
+    rows = []
+    for loan in range(1, 11):
+        for i, ym in enumerate(months(2011, 1, 36), start=1):
+            rows.append(row(loan, ym, i))
+    # кредиты 11–13: дефолт в декабре 2011 после 11 месяцев в "0" → PD12("0") вне выборки > 0
+    for loan in (11, 12, 13):
+        for i, ym in enumerate(months(2011, 1, 11), start=1):
+            rows.append(row(loan, ym, i))
+        rows.append(row(loan, "2011-12", 12, bucket="90+", status="default", days=90))
+    df = pd.DataFrame(rows)
+    # кредиты 1 и 2 дефолтят в марте 2013
+    for loan in (1, 2):
+        mask = (df["loan_id"] == loan) & (df["period_month"] >= "2013-03")
+        df.loc[mask, ["DPD_bucket", "status", "overdue_days"]] = ["90+", "default", 90]
+    return df
+
+
+def test_backtest_compares_forecast_with_actual():
+    df = ncl.prepare(backtest_rows())
+    bt = ncl.backtest(df, "2011-01", "2013-12", "2012-12").set_index("bucket")
+    zero = bt.loc["0"]
+    assert zero["loans"] == 10
+    assert zero["actual_defaults"] == 2
+    assert zero["predicted_defaults"] == pytest.approx(10 * zero["pd12_out_of_sample"])
+    assert zero["actual_to_predicted"] == pytest.approx(2 / zero["predicted_defaults"])
+    assert bt.loc["всего", "actual_defaults"] == 2
+
+
+def test_backtest_does_not_look_ahead():
+    raw = backtest_rows()
+    full = ncl.backtest(ncl.prepare(raw), "2011-01", "2013-12", "2012-12").set_index("bucket")
+    # те же данные до декабря 2012, но другое будущее: никто не дефолтит
+    alt = raw.copy()
+    alt.loc[alt["period_month"] >= "2013-01", ["DPD_bucket", "status", "overdue_days"]] = ["0", "active", 0]
+    other = ncl.backtest(ncl.prepare(alt), "2011-01", "2013-12", "2012-12").set_index("bucket")
+    assert other.loc["0", "pd12_out_of_sample"] == full.loc["0", "pd12_out_of_sample"]
+    assert other.loc["0", "lgd_out_of_sample"] == full.loc["0", "lgd_out_of_sample"]
+    assert other.loc["0", "actual_defaults"] == 0
+
+
+def test_backtest_without_horizon_creates_nothing(tmp_path, capsys):
+    from sqlalchemy import create_engine
+    db = tmp_path / "t.db"
+    engine = create_engine(f"sqlite:///{db}")
+    backtest_rows().to_sql("credit_fact_history", engine, index=False)
+    out = tmp_path / "out"
+    ncl.main(["--conn", f"sqlite:///{db}", "--outdir", str(out), "--backtest", "2013-06"])
+    assert "Горизонт проверки недоступен" in capsys.readouterr().out
+    assert not out.exists()
+    ncl.main(["--conn", f"sqlite:///{db}", "--outdir", str(out), "--start", "2011-01", "--backtest", "2012-12"])
+    assert (out / "ncl_backtest.csv").exists()
+    assert ncl.load_results(engine) is None  # таблицы NCL backtest не трогает
