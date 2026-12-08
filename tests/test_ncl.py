@@ -143,3 +143,56 @@ def test_cli_empty_fact_creates_nothing(tmp_path):
     out = tmp_path / "out"
     ncl.main(["--conn", f"sqlite:///{db}", "--outdir", str(out)])
     assert not out.exists()
+
+
+def build_fact_db(tmp_path):
+    from sqlalchemy import create_engine
+    rows = []
+    for loan in range(1, 4):
+        for i, ym in enumerate(months(2012, 1, 12), start=1):
+            rows.append(row(loan, ym, i, bal=1000.0 * loan))
+    rows.append(row(1, "2013-01", 13, bucket="90+", status="default", days=90, bal=1000.0))
+    rows.append(row(1, "2013-02", 14, bucket="90+", status="written_off", days=120, bal=0.0,
+                    rec=400.0, wo_p=600.0))
+    db = tmp_path / "t.db"
+    engine = create_engine(f"sqlite:///{db}")
+    pd.DataFrame(rows).to_sql("credit_fact_history", engine, index=False)
+    return db, engine
+
+
+def test_results_saved_to_db_and_rerun_overwrites(tmp_path):
+    db, engine = build_fact_db(tmp_path)
+    assert ncl.load_results(engine) is None
+    args = ["--conn", f"sqlite:///{db}", "--outdir", str(tmp_path / "out"), "--start", "2012-01", "--end", "2013-12"]
+    ncl.main(args)
+    ncl.main(args)
+    stored = ncl.load_results(engine)
+    csv = pd.read_csv(tmp_path / "out" / "ncl_annual.csv")
+    assert list(stored["annual"]["year"]) == [2012, 2013]
+    pd.testing.assert_frame_equal(stored["annual"][ncl.ANNUAL_COLUMNS], csv[ncl.ANNUAL_COLUMNS], check_dtype=False)
+
+    fresh = ncl.run_ncl(ncl.load_facts(engine), "2012-01", "2013-12")
+    assert stored["parameters"] == fresh["parameters"]
+    m = stored["monthly"][ncl.MONTHLY_COLUMNS]
+    pd.testing.assert_frame_equal(m, fresh["monthly"][ncl.MONTHLY_COLUMNS], check_dtype=False)
+
+
+def test_dashboard_tab_reads_tables_or_computes(tmp_path):
+    from credit_simulation.src import dashboard_app
+
+    db, _ = build_fact_db(tmp_path)
+    conn = f"sqlite:///{db}"
+
+    def tab_text(children):
+        return " ".join(str(getattr(c, "children", "")) for c in children)
+
+    computed = dashboard_app.build_ncl_tab(conn, "2012-01", "2013-12")
+    assert "расчёт при старте" in tab_text(computed)
+    ncl.main(["--conn", conn, "--outdir", str(tmp_path / "out"), "--start", "2012-01", "--end", "2013-12"])
+    stored = dashboard_app.build_ncl_tab(conn, "2012-01", "2013-12")
+    assert "таблицы ncl_*" in tab_text(stored)
+
+    def annual_table(children):
+        return next(c for c in children if type(c).__name__ == "DataTable" and c.columns[0]["id"] == "year").data
+
+    assert annual_table(stored) == annual_table(computed)

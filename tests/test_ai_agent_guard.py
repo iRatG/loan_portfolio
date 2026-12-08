@@ -18,6 +18,7 @@ from sql_guard import is_read_only_sql, readonly_sqlite_uri  # noqa: E402
 
 from credit_simulation.src import analysis_risk_module2 as an  # noqa: E402
 from credit_simulation.src import module2_simulator as m2  # noqa: E402
+from credit_simulation.src import ncl  # noqa: E402
 from tests.test_settings_metrics_pipeline import make_db  # noqa: E402
 
 
@@ -50,6 +51,7 @@ def sim_db(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("agent")
     engine = make_db(tmp, n_months=3)
     m2.simulate(engine, ROOT, workers=1)
+    ncl.main(["--conn", str(engine.url), "--outdir", str(tmp / "out")])
     return tmp / "t.db"
 
 
@@ -105,6 +107,7 @@ def test_db_context_examples_run_and_use_lowercase_status(sim_db):
     ctx = ctx[:ctx.index('"""', 20)]
     examples = re.findall(r"```sql\n(.*?)```", ctx, re.DOTALL)
     assert len(examples) >= 3
+    assert any("ncl_annual" in sql for sql in examples)
     for sql in examples:
         assert is_read_only_sql(sql)
         assert not query(sim_db, sql).empty, sql

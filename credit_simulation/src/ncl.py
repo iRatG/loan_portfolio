@@ -20,6 +20,17 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 PERFORMING_BUCKETS = ["0", "1-30", "31-60", "61-90"]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+NCL_TABLES = ("ncl_monthly", "ncl_annual", "ncl_parameters")
+MONTHLY_COLUMNS = [
+    "period_month", "gross", "reserve", "write_offs", "recoveries", "s3_ead", "s3_reserve", "new_defaults",
+    "new_default_ead", "provision_charge", "cor_annualized", "coverage", "stage2_share", "stage3_share",
+    "stage3_coverage",
+]
+ANNUAL_COLUMNS = [
+    "year", "provision_charge", "write_offs", "recoveries", "avg_gross", "new_defaults", "new_default_ead",
+    "reserve_end", "coverage_end", "stage3_share_end", "stage3_coverage_end", "cor", "ncl_rate",
+]
 NCL_COLUMNS = [
     "loan_id", "period_month", "MOB", "DPD_bucket", "overdue_days", "status",
     "balance_principal", "overdue_interest", "recovery_amount", "write_off_principal", "write_off_interest",
@@ -210,6 +221,70 @@ def run_ncl(df: pd.DataFrame, start: str, end: str) -> dict:
     return {"parameters": params, "monthly": monthly, "annual": annual_ncl(monthly)}
 
 
+# ----------------------------------------------------------------------------
+# Хранение результатов в базе
+# ----------------------------------------------------------------------------
+
+def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
+    rows = [("window_start", p.window_start, None, None), ("window_end", p.window_end, None, None),
+            ("lgd", "all", p.lgd, p.defaults_for_lgd)]
+    for b in PERFORMING_BUCKETS:
+        rows.append(("pd12", b, p.pd12[b], p.pd_observations[b]))
+        rows.append(("pd_lifetime", b, p.pd_lifetime[b], p.pd_observations[b]))
+    rows += [("recovery", str(j), r, p.defaults_for_lgd) for j, r in enumerate(p.recovery_curve, start=1)]
+    return pd.DataFrame(rows, columns=["parameter", "key", "value", "observations"])
+
+
+def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
+    def by_key(name: str) -> pd.DataFrame:
+        return df[df["parameter"] == name].set_index("key")
+
+    pd12, pdl, lgd = by_key("pd12"), by_key("pd_lifetime"), by_key("lgd")
+    rec = by_key("recovery")
+    rec = rec.set_index(rec.index.astype(int)).sort_index()
+    return RiskParameters(
+        window_start=str(by_key("window_start").index[0]),
+        window_end=str(by_key("window_end").index[0]),
+        pd12={b: float(pd12.at[b, "value"]) for b in PERFORMING_BUCKETS},
+        pd_lifetime={b: float(pdl.at[b, "value"]) for b in PERFORMING_BUCKETS},
+        pd_observations={b: int(pd12.at[b, "observations"]) for b in PERFORMING_BUCKETS},
+        recovery_curve=[float(v) for v in rec["value"]],
+        lgd=float(lgd.at["all", "value"]),
+        defaults_for_lgd=int(lgd.at["all", "observations"]),
+    )
+
+
+def save_results(engine: Engine, res: dict) -> None:
+    """Перезаписать таблицы ncl_monthly, ncl_annual, ncl_parameters (DDL — sql/create_ncl_tables.sql)."""
+    ddl = (PROJECT_ROOT / "sql" / "create_ncl_tables.sql").read_text(encoding="utf-8")
+    monthly = res["monthly"][MONTHLY_COLUMNS].copy()
+    monthly["period_month"] = monthly["period_month"].dt.strftime("%Y-%m-%d")
+    annual = res["annual"][ANNUAL_COLUMNS]
+    with engine.begin() as conn:
+        for stmt in filter(None, (x.strip() for x in ddl.split(";"))):
+            conn.execute(text(stmt))
+        for t in NCL_TABLES:
+            conn.execute(text(f"DELETE FROM {t}"))
+        monthly.to_sql("ncl_monthly", conn, if_exists="append", index=False)
+        annual.to_sql("ncl_annual", conn, if_exists="append", index=False)
+        parameters_to_rows(res["parameters"]).to_sql("ncl_parameters", conn, if_exists="append", index=False)
+
+
+def load_results(engine: Engine) -> Optional[dict]:
+    """Прочитать результаты из базы; None, если модуль NCL не запускался."""
+    with engine.begin() as conn:
+        existing = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type = 'table'"))}
+        if not set(NCL_TABLES) <= existing:
+            return None
+        monthly = pd.read_sql(text("SELECT * FROM ncl_monthly ORDER BY period_month"), conn,
+                              parse_dates=["period_month"])
+        annual = pd.read_sql(text("SELECT * FROM ncl_annual ORDER BY year"), conn)
+        params = pd.read_sql(text("SELECT * FROM ncl_parameters"), conn)
+    if monthly.empty or annual.empty or params.empty:
+        return None
+    return {"parameters": parameters_from_rows(params), "monthly": monthly, "annual": annual}
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Модуль 3: NCL и Cost of Risk")
     parser.add_argument("--conn", default="sqlite:///credit_sim.db")
@@ -218,7 +293,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--end", default="2015-12")
     args = parser.parse_args(argv)
 
-    df = load_facts(create_engine(args.conn, future=True))
+    engine = create_engine(args.conn, future=True)
+    df = load_facts(engine)
     if df.empty:
         print("credit_fact_history пуста. Запустите модули 1 и 2.")
         return
@@ -229,13 +305,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     res["annual"].to_csv(out / "ncl_annual.csv", index=False)
     (out / "ncl_parameters.json").write_text(
         json.dumps(asdict(res["parameters"]), ensure_ascii=False, indent=2), encoding="utf-8")
+    save_results(engine, res)
 
     p = res["parameters"]
     print(f"LGD = {p.lgd:.1%} (по {p.defaults_for_lgd} дефолтам)")
     print("PD12:", {b: round(v, 4) for b, v in p.pd12.items()})
     cols = ["year", "cor", "ncl_rate", "coverage_end", "stage3_share_end", "new_defaults"]
     print(res["annual"][cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
-    print("Сохранено в", out)
+    print(f"Сохранено в {out} и в таблицы {', '.join(NCL_TABLES)}")
 
 
 if __name__ == "__main__":
