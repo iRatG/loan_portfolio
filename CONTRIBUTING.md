@@ -16,14 +16,17 @@
 4. **Реализация** по `tasks.md`; отмечать выполненные пункты `- [x]`.
 5. **Архив.** В том же PR: `openspec archive <name> -y`. Дельта переносится в `openspec/specs/`, change уходит в `openspec/changes/archive/`.
 
-## Definition of Done для модулей 1–2 и аналитики
+## Definition of Done для модулей 1–3 и аналитики
 
 ```bash
 pytest                                           # unit-тесты, < 60 с
 python -m credit_simulation.src.main             # модуль 1
 python -m credit_simulation.src.module2_simulator  # модуль 2
 python -m credit_simulation.src.validation       # проверки реалистичности, код 0
+python -m credit_simulation.src.ncl              # модуль 3, если изменение влияет на NCL
 ```
+
+`pytest` и `openspec validate --all --strict` запускаются в GitHub Actions на каждый PR (`.github/workflows/ci.yml`); PR с красными проверками не сливается. Полная генерация в CI не запускается: она проверяется локально.
 
 В описании PR — сравнение ключевых метрик до и после: количество выдач по годам, PAR30/PAR90 на конец 2014 и 2015, средний default rate по годам, cure rate. Если метрики сдвинулись, объяснить почему.
 
