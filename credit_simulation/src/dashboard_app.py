@@ -6,11 +6,15 @@ from typing import List
 
 import pandas as pd
 import toml
-from sqlalchemy import create_engine, text
 
 import dash
 from dash import dcc, html, dash_table
 import plotly.express as px
+
+from sqlalchemy import create_engine
+
+from credit_simulation.src import analysis_risk_module2 as analysis
+from credit_simulation.src import ncl
 
 
 def load_config(path: Path) -> dict:
@@ -25,102 +29,97 @@ def load_config(path: Path) -> dict:
     return toml.load(path)
 
 
-def load_portfolio(conn_str: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def load_portfolio(conn_str: str) -> tuple[pd.DataFrame, ...]:
     """Загрузить данные портфеля для дашборда.
 
-    Args:
-      conn_str: Строка подключения SQLAlchemy.
+    Все риск-метрики берутся из модуля аналитики (единые определения, спека
+    ``risk-dashboard``); здесь только переименование колонок под графики.
 
     Returns:
       Кортеж датафреймов: (facts, bucket, cure, default, pay, vint, par, stage, roll, iss, iss_q).
     """
-    engine = create_engine(conn_str, future=True)
-    with engine.begin() as conn:
-        facts = pd.read_sql(text("SELECT * FROM credit_fact_history"), conn, parse_dates=["period_month"])  
-        # Issuance from loan_issue
-        issues = pd.read_sql(text("SELECT cohort_month, loan_amount, interest_rate, term_months FROM loan_issue"), conn, parse_dates=["cohort_month"])  
+    facts = analysis.load_facts(conn_str)
+    issues = analysis.load_issues(conn_str)
     if facts.empty:
-        # пустые placeholder
         empty = pd.DataFrame()
         return empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty
 
-    facts["pm"] = facts["period_month"].dt.to_period("M").dt.to_timestamp()
-    # KPI
-    bucket = facts.groupby(["pm", "DPD_bucket"]).size().rename("cnt").reset_index()
-    bucket["share"] = bucket["cnt"] / bucket.groupby("pm")["cnt"].transform("sum")
-    # Roll-rate (prev_bucket -> DPD_bucket per month)
-    facts = facts.sort_values(["loan_id", "period_month"])  
-    facts["prev_bucket"] = facts.groupby("loan_id")["DPD_bucket"].shift(1)
-    roll = (
-        facts.groupby(["pm", "prev_bucket", "DPD_bucket"]).size().rename("cnt").reset_index()
-    )
-    if len(roll):
-        roll["rate"] = roll["cnt"] / roll.groupby(["pm", "prev_bucket"])['cnt'].transform('sum')
-    # Cure
-    cure = facts.groupby("pm").apply(lambda s: ((s["DPD_bucket"] == "0") & (s["prev_bucket"].isin(["1-30","31-60","61-90","90+"])) ).mean()).rename("cure_rate").reset_index()
-    # Default
-    default = facts.groupby("pm")["status"].apply(lambda s: (s == "default").mean()).rename("default_rate").reset_index()
-    # Payments
-    pay = facts.groupby("pm").agg(scheduled_sum=("scheduled_payment","sum"), actual_sum=("actual_payment","sum")).reset_index()
-    pay["actual_vs_scheduled"] = (pay["actual_sum"]/pay["scheduled_sum"]).fillna(0)
-    # Vintage PD 12m (упрощенно)
-    first_pm = facts.groupby("loan_id")["pm"].transform("min")
-    facts["cohort"] = first_pm
-    vint = facts[facts["MOB"] <= 12].groupby(["loan_id"]).apply(lambda s: (s["status"]=="default").any()).rename("default_12m").reset_index()
-    vint = vint.merge(facts.groupby("loan_id")["cohort"].first().reset_index(), on="loan_id", how="left")
-    vint = vint.groupby("cohort")["default_12m"].mean().rename("vintage_pd_12m").reset_index()
+    m = analysis.compute_all(facts, issues)
 
-    # PAR/Stage
-    def par_stage(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-        pm = df["pm"]
-        d = df
-        # PAR
-        par = d.groupby(pm).apply(
-            lambda s: pd.Series({
-                "par30": float(s.loc[s["overdue_days"] >= 30, "balance_principal"].sum() / max(1.0, s["balance_principal"].sum())),
-                "par60": float(s.loc[s["overdue_days"] >= 60, "balance_principal"].sum() / max(1.0, s["balance_principal"].sum())),
-                "par90": float(s.loc[s["overdue_days"] >= 90, "balance_principal"].sum() / max(1.0, s["balance_principal"].sum())),
-            })
-        ).reset_index(names=["pm"])    
-        # Stage mix
-        def stage_row(s: pd.DataFrame) -> pd.Series:
-            bal = max(1.0, s["balance_principal"].sum())
-            stage1 = float(s.loc[s["overdue_days"] < 30, "balance_principal"].sum() / bal)
-            stage2 = float(s.loc[(s["overdue_days"] >= 30) & (s["overdue_days"] < 90), "balance_principal"].sum() / bal)
-            stage3 = float(s.loc[s["overdue_days"] >= 90, "balance_principal"].sum() / bal)
-            return pd.Series({"stage1": stage1, "stage2": stage2, "stage3": stage3})
-        stage = d.groupby(pm).apply(stage_row).reset_index(names=["pm"])    
-        return par, stage
-    par, stage = par_stage(facts)
+    def pm(df: pd.DataFrame) -> pd.DataFrame:
+        return df.rename(columns={"period_month": "pm"})
 
-    # Summary
-    summary = facts.groupby("pm").agg(
-        loans_cnt=("loan_id","nunique"),
-        bal_sum=("balance_principal","sum"),
-        ovd_pr_sum=("overdue_principal","sum"),
-        ovd_int_sum=("overdue_interest","sum"),
+    vint = m["vintage_pd_12m"].rename(columns={"cohort_month": "cohort"})
+
+    # Выдачи помесячно и поквартально
+    issues = issues.copy()
+    issues["pm"] = issues["cohort_month"].dt.to_period("M").dt.to_timestamp()
+    iss = issues.groupby("pm").agg(
+        loans_cnt=("loan_id", "count"),
+        amount_sum=("loan_amount", "sum"),
+        amount_avg=("loan_amount", "mean"),
+        rate_avg=("interest_rate", "mean"),
+        term_avg=("term_months", "mean"),
     ).reset_index()
-    # Issuance monthly (2010-2015 window будет применяться позже)
-    issues['pm'] = issues['cohort_month'].dt.to_period('M').dt.to_timestamp()
-    iss = issues.groupby('pm').agg(
-        loans_cnt=("cohort_month","count"),
-        amount_sum=("loan_amount","sum"),
-        amount_avg=("loan_amount","mean"),
-        rate_avg=("interest_rate","mean"),
-        term_avg=("term_months","mean"),
-    ).reset_index()
-    # Issuance quarterly
     iss_q = iss.copy()
-    iss_q['q'] = pd.to_datetime(iss_q['pm']).dt.to_period('Q').dt.to_timestamp()
-    iss_q = iss_q.groupby('q').agg(
-        loans_cnt=("loans_cnt","sum"),
-        amount_sum=("amount_sum","sum"),
-        amount_avg=("amount_avg","mean"),
-        rate_avg=("rate_avg","mean"),
-        term_avg=("term_avg","mean"),
+    iss_q["q"] = pd.to_datetime(iss_q["pm"]).dt.to_period("Q").dt.to_timestamp()
+    iss_q = iss_q.groupby("q").agg(
+        loans_cnt=("loans_cnt", "sum"),
+        amount_sum=("amount_sum", "sum"),
+        amount_avg=("amount_avg", "mean"),
+        rate_avg=("rate_avg", "mean"),
+        term_avg=("term_avg", "mean"),
     ).reset_index()
 
-    return facts, bucket, cure, default, pay, vint, par, stage, roll, iss, iss_q
+    return (
+        pm(facts), pm(m["bucket_distribution"]), pm(m["cure_rates"]), pm(m["default_rates"]),
+        pm(m["payment_ratios"]), vint, pm(m["par"]), pm(m["stage_mix"]), pm(m["roll_rates"]), iss, iss_q,
+    )
+
+
+def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -> list:
+    """Содержимое вкладки NCL: расчёт модуля 3 на тех же данных и окне 2010–2015."""
+    df = ncl.load_facts(create_engine(conn_str, future=True))
+    if df.empty:
+        return [html.P("Нет данных факта. Запустите модули 1 и 2.")]
+    res = ncl.run_ncl(df, start, end)
+    monthly, annual, p = res["monthly"], res["annual"], res["parameters"]
+
+    fig_res = px.line(monthly, x="period_month", y=["gross", "reserve"],
+                      title="NCL: валовый портфель и резерв ECL")
+    fig_cor = px.line(monthly, x="period_month", y="cor_annualized",
+                      title="NCL: Cost of Risk помесячно (годовое выражение)")
+    fig_cor.update_yaxes(tickformat=".1%")
+
+    pct_cols = ["cor", "ncl_rate", "coverage_end", "stage3_share_end", "stage3_coverage_end"]
+    ann = annual[["year", *pct_cols, "new_defaults"]].copy()
+    for c in pct_cols:
+        ann[c] = (ann[c] * 100).round(2)
+    ann["new_defaults"] = ann["new_defaults"].astype(int)
+    names = {"year": "Год", "cor": "CoR, %", "ncl_rate": "NCL rate, %", "coverage_end": "Покрытие на конец, %",
+             "stage3_share_end": "Доля Stage 3, %", "stage3_coverage_end": "Покрытие Stage 3, %",
+             "new_defaults": "Новых дефолтов"}
+    annual_table = dash_table.DataTable(
+        columns=[{"name": names[c], "id": c} for c in ann.columns], data=ann.to_dict("records"),
+        style_cell={"textAlign": "right"}, style_table={"marginBottom": "16px"},
+    )
+    param_rows = [{"bucket": b, "pd12": round(p.pd12[b] * 100, 2), "pdl": round(p.pd_lifetime[b] * 100, 2),
+                   "n": p.pd_observations[b]} for b in ncl.PERFORMING_BUCKETS]
+    param_table = dash_table.DataTable(
+        columns=[{"name": "Бакет", "id": "bucket"}, {"name": "PD12, %", "id": "pd12"},
+                 {"name": "PD lifetime, %", "id": "pdl"}, {"name": "Наблюдений", "id": "n"}],
+        data=param_rows, style_cell={"textAlign": "right"},
+    )
+    return [
+        html.P("Модуль 3: резерв ECL по стадиям IFRS9 (прокси), Cost of Risk = (Δрезерва + списания) / "
+               "средний портфель, NCL rate = списания / средний портфель. Методология — спека ncl-cost-of-risk."),
+        html.H4("Годовые показатели"), annual_table,
+        dcc.Graph(figure=fig_res), dcc.Graph(figure=fig_cor),
+        html.H4(f"Параметры риска (окно {p.window_start} – {p.window_end})"),
+        html.P(f"LGD = {p.lgd:.1%} по {p.defaults_for_lgd} закрытым дефолтам; "
+               f"кривая взыскания — {len(p.recovery_curve)} мес."),
+        param_table,
+    ]
 
 
 def build_app(conn: str, cfg_path: Path) -> dash.Dash:
@@ -410,6 +409,7 @@ def build_app(conn: str, cfg_path: Path) -> dash.Dash:
         dcc.Tab(label="Vintages", children=[html.P(tab_desc["Vintages"])] + [c for c in charts if getattr(c, 'figure', None) and getattr(c.figure, 'layout', None) and ('Vintage PD' in (c.figure.layout.title.text or ''))]),
         dcc.Tab(label="Issuance", children=[html.P("Аналитика по выданному портфелю (2010–2015): объём, кол-во, средний чек и ставка."), *issuance_charts]),
         dcc.Tab(label="Quarterly", children=[html.P(tab_desc["Quarterly"])] + quarterly_children),
+        dcc.Tab(label="NCL", children=build_ncl_tab(conn)),
     ])
 
     # Навигационная панель

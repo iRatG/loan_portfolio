@@ -23,6 +23,7 @@ class SeasonalParams:
     k_issue: float
     k_amount: float
     period_name: str | None
+    k_delinquency: float = 1.0
 
 
 def month_key(y: int, m: int) -> str:
@@ -127,6 +128,7 @@ def get_seasonal_params(seasons: List[Dict], dt: date) -> SeasonalParams:
                 k_issue=float(period.get("k_issue", 1.0)),
                 k_amount=float(period.get("k_amount", 1.0)),
                 period_name=str(period.get("period_name")) if period.get("period_name") else None,
+                k_delinquency=float(period.get("k_delinquency", 1.0)),
             )
     return SeasonalParams(k_issue=1.0, k_amount=1.0, period_name=None)
 

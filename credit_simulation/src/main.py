@@ -9,11 +9,16 @@ from typing import Dict, List
 
 from sqlalchemy.engine import Engine
 
-from utils.config_loader import ensure_dir, get_project_root, load_config, save_json
-from utils.validators import validate_config
-from database.connection import get_engine, run_ddl_sqlite
-from database.models import MacroLogRecord, aggregate_report_counts, upsert_macro_log
-from generators.macro_calculator import (
+from credit_simulation.src.utils.config_loader import ensure_dir, get_project_root, load_config, save_json
+from credit_simulation.src.utils.validators import validate_config
+from credit_simulation.src.database.connection import get_engine, run_ddl_sqlite
+from credit_simulation.src.database.models import (
+    MacroLogRecord,
+    aggregate_report_counts,
+    delete_batch,
+    upsert_macro_log,
+)
+from credit_simulation.src.generators.macro_calculator import (
     MacroParams,
     calculate_k_macro,
     get_seasonal_params,
@@ -22,7 +27,7 @@ from generators.macro_calculator import (
     load_season_reference,
     month_key,
 )
-from generators.loan_generator import (
+from credit_simulation.src.generators.loan_generator import (
     LoanParamsCfg,
     calculate_monthly_issuance,
     generate_loans_for_month,
@@ -82,9 +87,14 @@ def main() -> None:
 
     base_monthly_issuance = int(cfg["simulation"]["base_monthly_issuance"])
 
+    alpha_rate = float(cfg["sensitivity"]["alpha_rate"])
+    beta_employment = float(cfg["sensitivity"]["beta_employment"])
+
     total_inserted = 0
     batch_id = f"{start_year}-{end_year}"
-    report_stats: Dict[str, int] = {}
+    removed = delete_batch(engine, batch_id)
+    if removed:
+        logger.info("Удалён прежний пакет %s: %d выдач", batch_id, removed)
 
     for y in range(start_year, end_year + 1):
         for m in range(1, 13):
@@ -98,6 +108,8 @@ def main() -> None:
                 macro=macro,
                 seasonal=seasonal,
                 rng=rng,
+                alpha_rate=alpha_rate,
+                beta_employment=beta_employment,
             )
 
             loans = generate_loans_for_month(
@@ -114,11 +126,7 @@ def main() -> None:
             inserted = save_loans_to_db(engine, loans)
             total_inserted += inserted
 
-            k_macro = calculate_k_macro(
-                macro,
-                alpha_rate=float(cfg["sensitivity"]["alpha_rate"]),
-                beta_employment=float(cfg["sensitivity"]["beta_employment"]),
-            )
+            k_macro = calculate_k_macro(macro, alpha_rate=alpha_rate, beta_employment=beta_employment)
             upsert_macro_log(
                 engine,
                 MacroLogRecord(
