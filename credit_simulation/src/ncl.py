@@ -24,6 +24,8 @@ from credit_simulation.src.generators.macro_calculator import interpolate_monthl
 from credit_simulation.src.utils.settings import ScenarioSettings, load_ncl_scenarios
 
 PERFORMING_BUCKETS = ["0", "1-30", "31-60", "61-90"]
+MOB_BANDS = ("0-6", "7-12", "13-24", "25+")
+MIN_SEGMENT_OBS = 500  # меньше наблюдений в сегменте бакет × MOB — берётся PD бакета
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS_PATH = PROJECT_ROOT / "credit_simulation" / "config" / "ncl_scenarios.json"
 NCL_TABLES = ("ncl_monthly", "ncl_annual", "ncl_parameters")
@@ -59,6 +61,11 @@ class RiskParameters:
     discounted: bool = False
     # Прогнозная поправка (change ncl-forward-looking): beta, z_mean, сценарии; пусто — TTC
     forward_looking: Dict[str, Any] = field(default_factory=dict)
+    # PD по сегментам «бакет|группа MOB» (change ncl-pd-by-mob); сегменты с n < min_segment_obs не хранятся
+    pd12_segments: Dict[str, float] = field(default_factory=dict)
+    pd_lifetime_segments: Dict[str, float] = field(default_factory=dict)
+    segment_observations: Dict[str, int] = field(default_factory=dict)
+    min_segment_obs: int = MIN_SEGMENT_OBS
 
     @property
     def recovery_tail(self) -> np.ndarray:
@@ -133,6 +140,42 @@ def estimate_pd(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int) 
     return pd12, pdl, n, t12, tl
 
 
+def mob_band(mob: pd.Series) -> pd.Series:
+    """Группа MOB: 0-6, 7-12, 13-24, 25+."""
+    m = mob.to_numpy()
+    return pd.Series(np.select([m <= 6, m <= 12, m <= 24], MOB_BANDS[:3], MOB_BANDS[3]), index=mob.index)
+
+
+def segment_key(df: pd.DataFrame) -> pd.Series:
+    """Ключ сегмента «бакет|группа MOB»."""
+    return df["DPD_bucket"].astype(str) + "|" + mob_band(df["MOB"])
+
+
+def estimate_segment_pd(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int,
+                        min_obs: int) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, int]]:
+    """PD12 и PD lifetime по сегментам бакет × MOB; только сегменты с числом строк ≥ min_obs."""
+    act = df[(df["status"] == "active") & df["mi"].between(start_mi, end_mi)
+             & df["DPD_bucket"].isin(PERFORMING_BUCKETS)]
+    dmi = act["loan_id"].map(fd["default_mi"])
+    g = pd.DataFrame({
+        "k": segment_key(act), "w": (dmi > act["mi"]) & (dmi <= act["mi"] + 12), "e": dmi > act["mi"],
+    }).groupby("k").agg(n=("w", "size"), pd12=("w", "mean"), pdl=("e", "mean"))
+    g = g[g["n"] >= min_obs]
+    return ({k: float(v) for k, v in g["pd12"].items()}, {k: float(v) for k, v in g["pdl"].items()},
+            {k: int(v) for k, v in g["n"].items()})
+
+
+def row_pd(df: pd.DataFrame, params: RiskParameters) -> Tuple[pd.Series, pd.Series]:
+    """PD12 и PD lifetime каждой строки: по сегменту бакет × MOB, если он оценён, иначе по бакету."""
+    pd12 = df["DPD_bucket"].map(params.pd12)
+    pdl = df["DPD_bucket"].map(params.pd_lifetime)
+    if params.pd12_segments:
+        key = segment_key(df)
+        pd12 = key.map(params.pd12_segments).combine_first(pd12)
+        pdl = key.map(params.pd_lifetime_segments).combine_first(pdl)
+    return pd12.fillna(0.0), pdl.fillna(0.0)
+
+
 def estimate_recovery(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int) -> tuple:
     """Кривая R(j) по дефолтам окна с завершённым взысканием."""
     last_status = df.groupby("loan_id", sort=False)["status"].last()
@@ -150,12 +193,16 @@ def estimate_recovery(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi:
     return curve, float(1.0 - sum(curve)), int(len(closed))
 
 
-def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.DataFrame] = None) -> RiskParameters:
+def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.DataFrame] = None,
+                        min_segment_obs: int = MIN_SEGMENT_OBS) -> RiskParameters:
     fd = first_defaults(df) if fd is None else fd
     s, e = ym_index(start), ym_index(end)
     pd12, pdl, n, t12, tl = estimate_pd(df, fd, s, e)
+    seg12, segl, segn = estimate_segment_pd(df, fd, s, e, min_segment_obs)
     curve, lgd, ndef = estimate_recovery(df, fd, s, e)
-    return RiskParameters(start, end, pd12, pdl, n, curve, lgd, ndef, t12, tl)
+    return RiskParameters(start, end, pd12, pdl, n, curve, lgd, ndef, t12, tl,
+                          pd12_segments=seg12, pd_lifetime_segments=segl, segment_observations=segn,
+                          min_segment_obs=min_segment_obs)
 
 
 # ----------------------------------------------------------------------------
@@ -177,19 +224,21 @@ def forward_average(z: pd.Series, horizon: int) -> pd.Series:
     return z.rolling(horizon).mean().shift(-horizon)
 
 
-def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Dict[str, float], z: pd.Series,
+def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: pd.Series,
                                start_mi: int, end_mi: int, horizon: int = 12) -> Tuple[float, float, int]:
     """Чувствительность β дефолтов к макро: WLS log(факт / TTC-прогноз) месяца t на среднее фактора за t+1 … t+h.
 
     Факт — число активных кредитов месяца t с первым дефолтом в t+1 … t+12; прогноз — Σ PD12 TTC
-    их бакетов; веса — прогноз. Возвращает (β, z̄ — взвешенное среднее фактора, число месяцев).
+    их сегментов (``pd12`` — RiskParameters: бакет × MOB с откатом на бакет; или словарь по бакетам);
+    веса — прогноз. Возвращает (β, z̄ — взвешенное среднее фактора, число месяцев).
     """
     act = df[(df["status"] == "active") & df["mi"].between(start_mi, end_mi)]
     dmi = act["loan_id"].map(fd["default_mi"])
     hit = (dmi > act["mi"]) & (dmi <= act["mi"] + 12)
+    expected = row_pd(act, pd12)[0] if isinstance(pd12, RiskParameters) else act["DPD_bucket"].map(pd12).fillna(0.0)
     g = pd.DataFrame({
         "a": hit.groupby(act["mi"]).sum(),
-        "e": act["DPD_bucket"].map(pd12).fillna(0.0).groupby(act["mi"]).sum(),
+        "e": expected.groupby(act["mi"]).sum(),
     })
     g["zf"] = forward_average(z, horizon).reindex(g.index)
     g = g[(g["a"] > 0) & (g["e"] > 0) & g["zf"].notna()]
@@ -206,10 +255,14 @@ def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Dict[st
     return beta, zbar, int(len(g))
 
 
-def forward_looking_settings(df: pd.DataFrame, fd: pd.DataFrame, pd12: Dict[str, float], z: pd.Series,
+def forward_looking_settings(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: pd.Series,
                              sc: ScenarioSettings, start_mi: int, end_mi: int) -> Dict[str, Any]:
     beta, zbar, n = estimate_macro_sensitivity(df, fd, pd12, z, start_mi, end_mi, sc.horizon_months)
+    zf = forward_average(z, sc.horizon_months)
+    zf = zf[(zf.index >= start_mi) & (zf.index <= end_mi)].dropna()
+    z_range = float(zf.max() - zf.min()) if not zf.empty else 0.0  # узкий размах — β оценена ненадёжно
     return {"driver": sc.driver, "horizon_months": sc.horizon_months, "beta": beta, "z_mean": zbar,
+            "z_range": z_range,
             "months": n, "multiplier_bounds": [float(b) for b in sc.multiplier_bounds],
             "scenarios": [s.model_dump() for s in sc.scenarios]}
 
@@ -271,8 +324,7 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
     s2 = ~s3 & (df["overdue_days"] >= 30)
     stage = np.where(s3, 3, np.where(s2, 2, 1))
 
-    pd12 = df["DPD_bucket"].map(params.pd12).fillna(0.0)
-    pdl = df["DPD_bucket"].map(params.pd_lifetime).fillna(0.0)
+    pd12, pdl = row_pd(df, params)
     fl = params.forward_looking
     if fl:
         if macro is None:
@@ -361,18 +413,19 @@ def load_monthly_rates(engine: Engine) -> pd.Series:
 
 
 def run_ncl(df: pd.DataFrame, start: str, end: str, monthly_rate: Optional[pd.Series] = None,
-            scenarios: Optional[ScenarioSettings] = None, macro: Optional[pd.Series] = None) -> dict:
+            scenarios: Optional[ScenarioSettings] = None, macro: Optional[pd.Series] = None,
+            min_segment_obs: int = MIN_SEGMENT_OBS) -> dict:
     """Полный расчёт: параметры, помесячные и годовые показатели в окне [start, end].
 
     С ``monthly_rate`` ECL дисконтируется по ставке кредита. Со ``scenarios`` PD взвешиваются
     по макросценариям (β оценивается на том же окне); ``macro`` по умолчанию — из macro_reference.json.
     """
     fd = first_defaults(df)
-    params = estimate_parameters(df, start, end, fd)
+    params = estimate_parameters(df, start, end, fd, min_segment_obs)
     params.discounted = monthly_rate is not None
     if scenarios is not None:
         macro = load_macro_series(scenarios.driver) if macro is None else macro
-        params.forward_looking = forward_looking_settings(df, fd, params.pd12, macro, scenarios,
+        params.forward_looking = forward_looking_settings(df, fd, params, macro, scenarios,
                                                           ym_index(start), ym_index(end))
     monthly = monthly_ncl(compute_ecl(df, params, fd, monthly_rate, macro), fd)
     s, e = ym_index(start), ym_index(end)
@@ -408,12 +461,12 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     snap = df[(df["mi"] == t) & (df["status"] == "active")]
     dmi = snap["loan_id"].map(fd_full["default_mi"])
     defaulted = (dmi > t) & (dmi <= t + 12)
-    pd12 = snap["DPD_bucket"].map(oos.pd12).fillna(0.0)
+    pd12 = row_pd(snap, oos)[0]
     pd12_fl = pd.Series(np.nan, index=snap.index)
     fl: Dict[str, Any] = {}
     if scenarios is not None:
         macro = load_macro_series(scenarios.driver) if macro is None else macro
-        fl = forward_looking_settings(known, first_defaults(known), oos.pd12, macro[macro.index <= t], scenarios,
+        fl = forward_looking_settings(known, first_defaults(known), oos, macro[macro.index <= t], scenarios,
                                       ym_index(start), t - 12)
         z_t = float(macro.get(t, fl["z_mean"]))
         pd12_fl = pd12 * weighted_multiplier(z_t, fl)  # PD12 ≪ 1, ограничение min(1, ·) не срабатывает
@@ -439,6 +492,7 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
         g["predicted_default_ead"] > 0)
     g["actual_to_predicted_fl"] = g["actual_defaults"] / g["predicted_defaults_fl"].where(g["predicted_defaults_fl"] > 0)
     g["fl_beta"] = fl.get("beta", np.nan)
+    g["fl_z_range"] = fl.get("z_range", np.nan)
     g["fl_multiplier"] = weighted_multiplier(z_t, fl) if fl else np.nan
     g["lgd_out_of_sample"] = oos.lgd
     g["lgd_in_sample"] = full.lgd
@@ -448,7 +502,7 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     return g[["asof", "bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults",
               "actual_defaults", "actual_default_rate", "actual_to_predicted", "predicted_default_ead",
               "actual_default_ead", "actual_to_predicted_ead", "lgd_out_of_sample", "lgd_in_sample", "pd_window",
-              "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_multiplier"]]
+              "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_z_range", "fl_multiplier"]]
 
 
 # ----------------------------------------------------------------------------
@@ -464,9 +518,14 @@ def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
         rows.append(("ttd12", b, p.ttd12.get(b, 0.0), p.pd_observations[b]))
         rows.append(("ttd_lifetime", b, p.ttd_lifetime.get(b, 0.0), p.pd_observations[b]))
     rows += [("recovery", str(j), r, p.defaults_for_lgd) for j, r in enumerate(p.recovery_curve, start=1)]
+    rows.append(("min_segment_obs", "all", float(p.min_segment_obs), None))
+    for k in sorted(p.pd12_segments):
+        rows.append(("pd12_seg", k, p.pd12_segments[k], p.segment_observations.get(k)))
+        rows.append(("pd_lifetime_seg", k, p.pd_lifetime_segments[k], p.segment_observations.get(k)))
     fl = p.forward_looking
     if fl:
         rows += [("fl_beta", fl["driver"], fl["beta"], fl["months"]), ("fl_z_mean", fl["driver"], fl["z_mean"], None),
+                 ("fl_z_range", fl["driver"], fl.get("z_range", 0.0), None),
                  ("fl_horizon", "all", float(fl["horizon_months"]), None),
                  ("fl_bounds", "low", fl["multiplier_bounds"][0], None),
                  ("fl_bounds", "high", fl["multiplier_bounds"][1], None)]
@@ -489,10 +548,12 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
         weights, shifts, bounds = by_key("fl_weight"), by_key("fl_shift"), by_key("fl_bounds")
         fl = {"driver": str(beta.index[0]), "horizon_months": int(by_key("fl_horizon")["value"].iloc[0]),
               "beta": float(beta["value"].iloc[0]), "z_mean": float(by_key("fl_z_mean")["value"].iloc[0]),
+              "z_range": float(by_key("fl_z_range")["value"].iloc[0]) if not by_key("fl_z_range").empty else 0.0,
               "months": int(beta["observations"].iloc[0]),
               "multiplier_bounds": [float(bounds.at["low", "value"]), float(bounds.at["high", "value"])],
               "scenarios": [{"name": str(n), "weight": float(weights.at[n, "value"]),
                              "rate_cbr_shift": float(shifts.at[n, "value"])} for n in weights.index]}
+    seg12, segl, mso = by_key("pd12_seg"), by_key("pd_lifetime_seg"), by_key("min_segment_obs")
     return RiskParameters(
         window_start=str(by_key("window_start").index[0]),
         window_end=str(by_key("window_end").index[0]),
@@ -506,6 +567,10 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
         ttd_lifetime={b: float(tl.at[b, "value"]) for b in PERFORMING_BUCKETS if b in tl.index},
         discounted=bool(disc["value"].iloc[0]) if not disc.empty else False,
         forward_looking=fl,
+        pd12_segments={str(k): float(v) for k, v in seg12["value"].items()},
+        pd_lifetime_segments={str(k): float(v) for k, v in segl["value"].items()},
+        segment_observations={str(k): int(v) for k, v in seg12["observations"].items()},
+        min_segment_obs=int(mso["value"].iloc[0]) if not mso.empty else MIN_SEGMENT_OBS,
     )
 
 
@@ -581,7 +646,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         fl = p.forward_looking
         z_end = float(load_macro_series(fl["driver"]).get(ym_index(args.end), fl["z_mean"]))
         print(f"Прогнозная поправка: beta = {fl['beta']:.4f} на 1 п.п. {fl['driver']} (по {fl['months']} мес.), "
-              f"средний фактор {fl['z_mean']:.2f}; множитель PD12 на {args.end}: {weighted_multiplier(z_end, fl):.3f}")
+              f"средний фактор {fl['z_mean']:.2f}, размах {fl.get('z_range', 0.0):.2f} п.п.; множитель PD12 на {args.end}: {weighted_multiplier(z_end, fl):.3f}")
     cols = ["year", "cor", "ncl_rate", "coverage_end", "stage3_share_end", "new_defaults"]
     print(res["annual"][cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
     print(f"Сохранено в {out} и в таблицы {', '.join(NCL_TABLES)}")
@@ -601,7 +666,7 @@ def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace,
             "actual_to_predicted", "actual_to_predicted_ead"]
     if scenarios is not None:
         cols += ["predicted_defaults_fl", "actual_to_predicted_fl"]
-        print(f"Макропоправка: beta = {bt['fl_beta'].iloc[0]:.4f}, множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
+        print(f"Макропоправка: beta = {bt['fl_beta'].iloc[0]:.4f} (размах фактора {bt['fl_z_range'].iloc[0]:.2f} п.п.), множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
     print(f"Backtest на {args.backtest}: PD по окну {bt['pd_window'].iloc[0]}, "
           f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%})")
     print(bt[cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
