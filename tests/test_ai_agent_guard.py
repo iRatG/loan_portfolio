@@ -17,9 +17,7 @@ import portfolio_sql  # noqa: E402
 from sql_guard import is_read_only_sql, readonly_sqlite_uri  # noqa: E402
 
 from credit_simulation.src import analysis_risk_module2 as an  # noqa: E402
-from credit_simulation.src import module2_simulator as m2  # noqa: E402
 from credit_simulation.src import ncl  # noqa: E402
-from tests.test_settings_metrics_pipeline import make_db  # noqa: E402
 
 
 @pytest.mark.parametrize("sql", [
@@ -44,15 +42,6 @@ def test_read_only_sql_accepted(sql):
 ])
 def test_write_sql_rejected(sql):
     assert not is_read_only_sql(sql)
-
-
-@pytest.fixture(scope="module")
-def sim_db(tmp_path_factory):
-    tmp = tmp_path_factory.mktemp("agent")
-    engine = make_db(tmp, n_months=3)
-    m2.simulate(engine, ROOT, workers=1)
-    ncl.main(["--conn", str(engine.url), "--outdir", str(tmp / "out")])
-    return tmp / "t.db"
 
 
 def test_readonly_engine_blocks_writes(sim_db):
@@ -125,7 +114,7 @@ def test_agent_config_reads_env_file(tmp_path, monkeypatch):
     db = tmp_path / "x.db"
     db.write_bytes(b"")
     env = tmp_path / ".env"
-    env.write_text(f"OPENAI_API_KEY=test-key\nOPENAI_MODEL=gpt-test\nOPENAI_TEMPERATURE=0.5\n"
+    env.write_text(f"LLM_PROVIDER=openai\nOPENAI_API_KEY=test-key\nOPENAI_MODEL=gpt-test\nOPENAI_TEMPERATURE=0.5\n"
                    f"DB_PATH={db}\nLOG_LEVEL=DEBUG\n", encoding="utf-8")
     for var in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_TEMPERATURE", "DB_PATH", "LOG_LEVEL", "LLM_PROVIDER"):
         monkeypatch.delenv(var, raising=False)
