@@ -16,7 +16,7 @@ import json
 import logging
 import os
 import time
-from calendar import monthrange
+from calendar import isleap, monthrange
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -69,6 +69,10 @@ FACT_COLUMNS = [
 ]
 
 MAX_EXTRA_MONTHS = 240  # предохранитель от бесконечного цикла после срока
+MAX_DUE_DAY = 28        # день платежа — день выдачи, но не позже 28-го: дата есть в каждом месяце
+# Модель взносов: наибольший допустимый возраст неоплаченного взноса на конец месяца для целевого бакета
+# ("0" — платит всё, включая взнос этого дня; "90+" — не платит ничего)
+TARGET_MAX_AGE: Dict[str, Optional[int]] = {"0": -1, "1-30": 30, "31-60": 60, "61-90": 90, "90+": None}
 
 
 def q(x: Decimal) -> Decimal:
@@ -107,6 +111,23 @@ def annuity_payment_decimal(principal: Decimal, monthly_rate: Decimal, term: int
         return q(principal / Decimal(term))
     growth = (Decimal(1) + monthly_rate) ** term
     return q(principal * monthly_rate * growth / (growth - Decimal(1)))
+
+
+def due_day(issue_day: int) -> int:
+    """День платежа по кредиту: день выдачи, но не позже 28-го."""
+    return min(int(issue_day), MAX_DUE_DAY)
+
+
+def year_fraction(start_ord: int, end_ord: int) -> Decimal:
+    """Доля года между датами по фактическим дням: дни каждого календарного года / 365 (366)."""
+    total = ZERO
+    s = start_ord
+    while s < end_ord:
+        y = date.fromordinal(s).year
+        nxt = min(end_ord, date(y + 1, 1, 1).toordinal())
+        total += Decimal(nxt - s) / Decimal(366 if isleap(y) else 365)
+        s = nxt
+    return total
 
 
 def bucket_for_days(days: int) -> str:
@@ -172,6 +193,7 @@ class SimContext:
     recovery: RecoverySettings
     batch_id: str
     max_worsen_steps: int = 1
+    payment_model: str = "policy"   # installments | policy (см. CollectionsSettings)
 
     def matrix_year(self, year: int) -> Dict[str, Dict[str, float]]:
         """Матрица года; если года нет — ближайший (при равенстве — более ранний)."""
@@ -217,14 +239,196 @@ class LoanInput:
     term: int
     start_y: int
     start_m: int
+    issue_day: int = 1
 
 
 # ----------------------------------------------------------------------------
 # Симуляция одного кредита
 # ----------------------------------------------------------------------------
 
+def _recovery_month(balance: Decimal, ovd_i: Decimal, ead: Decimal, months_since_default: int,
+                    rec: RecoverySettings, rng: Random) -> tuple:
+    """Месяц взыскания после дефолта: (остаток, просроч. проценты, взыскано, тело, проценты,
+    списано тело, списано проценты, статус, сценарий)."""
+    share = D(rec.monthly_recovery_curve[months_since_default - 1])
+    mult = D(round(rng.uniform(*rec.noise_range), 6))
+    recovery_amount = min(balance + ovd_i, q(ead * share * mult))
+    paid_i = min(recovery_amount, ovd_i)
+    ovd_i -= paid_i
+    paid_p = recovery_amount - paid_i
+    balance -= paid_p
+    wo_p = wo_i = ZERO
+    if balance + ovd_i <= EPS:
+        status, scenario = "repaid", "recovery"
+        wo_p, wo_i = balance, ovd_i
+        balance = ovd_i = ZERO
+    elif months_since_default >= rec.write_off_after_months:
+        status, scenario = "written_off", "write_off"
+        wo_p, wo_i = balance, ovd_i
+        balance = ovd_i = ZERO
+    else:
+        status, scenario = "default", "recovery"
+    return balance, ovd_i, recovery_amount, paid_p, paid_i, wo_p, wo_i, status, scenario
+
+
 def simulate_loan(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tuple]:
     """Смоделировать всю историю кредита и вернуть строки факта (кортежи в порядке FACT_COLUMNS)."""
+    if ctx.payment_model == "installments":
+        return _simulate_installments(loan, ctx, rng)
+    return _simulate_policy(loan, ctx, rng)
+
+
+def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tuple]:
+    """Модель неоплаченных взносов: бакет, DPD и дефолт следуют из денег.
+
+    Взнос (проценты периода по фактическим дням + плановое тело) наступает в день платежа
+    каждого месяца начиная с MOB 1. Матрица задаёт целевой бакет; заёмщик гасит самые старые
+    взносы, пока возраст старейшего неоплаченного на конец месяца не станет не больше границы
+    целевого бакета. DPD — этот возраст, бакет — по DPD, дефолт — DPD > 90.
+    """
+    annual = loan.rate_percent / Decimal(100)
+    A = annuity_payment_decimal(loan.amount, annual / Decimal(12), loan.term)
+    noise = ctx.noise
+    rec = ctx.recovery
+    pay_day = due_day(loan.issue_day)
+    prev_due = date(loan.start_y, loan.start_m, loan.issue_day).toordinal()  # проценты — с даты выдачи
+
+    balance = loan.amount
+    ovd_p = ovd_i = ead = ZERO
+    dpd = 0
+    status = "active"
+    state = "0"                      # наблюдаемый бакет прошлого месяца — строка матрицы
+    forced: Optional[str] = None     # форс-мажор: не платит, пока бакет не дойдёт до этого
+    months_since_default = 0
+    arrears: Deque[List] = deque()   # [дата платежа (ордината), неоплаченная сумма]
+
+    rows: List[tuple] = []
+    mob = 0
+    while True:
+        if mob > loan.term + MAX_EXTRA_MONTHS:
+            raise RuntimeError(f"loan {loan.loan_id}: история не завершилась за {mob} месяцев")
+        y, m = month_add(loan.start_y, loan.start_m, mob)
+        drv = ctx.month_drivers(y, m)
+        days_in_month = monthrange(y, m)[1]
+        month_end = end_of_month(y, m)
+        period = month_end.isoformat()
+        end_ord = month_end.toordinal()
+
+        if status == "default":
+            months_since_default += 1
+            (balance, ovd_i, recovery_amount, paid_p, paid_i, wo_p, wo_i, status,
+             scenario) = _recovery_month(balance, ovd_i, ead, months_since_default, rec, rng)
+            dpd += days_in_month
+            rows.append(_row(loan, ctx, period, mob, "90+", dpd, balance, balance, ZERO, ovd_i, ZERO,
+                             recovery_amount, paid_p, paid_i, recovery_amount, wo_p, wo_i, status,
+                             scenario, drv))
+            if status != "default":
+                break
+            mob += 1
+            continue
+
+        if mob == 0:  # месяц выдачи: взносов ещё нет
+            rows.append(_row(loan, ctx, period, mob, "0", 0, balance, ZERO, ZERO, ZERO, ZERO, ZERO,
+                             ZERO, ZERO, ZERO, ZERO, ZERO, "active", "base", drv))
+            mob += 1
+            continue
+
+        due_ord = date(y, m, pay_day).toordinal()
+        in_schedule = mob <= loan.term
+        interest = q(balance * annual * year_fraction(prev_due, due_ord))
+        prev_due = due_ord
+        if in_schedule:
+            sched_payment = A
+            not_due = balance - ovd_p
+            sched_p = not_due if mob == loan.term else max(ZERO, min(not_due, A - interest))
+            scenario = "base"
+        else:
+            sched_payment = sched_p = ZERO
+            scenario = "post_maturity"
+
+        # 1. Полное досрочное погашение
+        if rng.random() < noise.full_early_repay_prob:
+            paid_i = ovd_i + interest
+            paid_p = balance
+            rows.append(_row(loan, ctx, period, mob, "0", 0, ZERO, ZERO, interest, ZERO, sched_payment,
+                             paid_p + paid_i, paid_p, paid_i, ZERO, ZERO, ZERO, "repaid", "early_repay", drv))
+            break
+
+        # 2. Целевой бакет: форс-мажор или матрица
+        no_debt_at_start = ovd_p == 0 and ovd_i == 0
+        jump_p = noise.jump_to_delinquency_prob * (noise.shock_multiplier if drv.rate_cbr >= 12.0 else 1.0)
+        if forced is not None:
+            intent, scenario = "90+", "jump"
+        elif ORDER[state] < ORDER["61-90"] and rng.random() < jump_p:
+            forced, intent, scenario = "61-90", "90+", "jump"
+        else:
+            intent = choose_bucket(rng, ctx.migration_probs(y, state, drv))
+
+        tech_delay = tech_visible = False
+        if intent == "0" and no_debt_at_start and rng.random() < noise.tech_delay_prob:
+            tech_delay, scenario = True, "tech_delay"
+            lo, hi = noise.tech_delay_days
+            tech_visible = end_ord - due_ord < rng.randint(lo, hi)  # оплата позже конца месяца
+
+        # 3. Взнос наступает; оплата самых старых взносов до целевого возраста
+        ovd_i += interest
+        ovd_p += sched_p
+        _arrears_add(arrears, due_ord, interest + sched_p)
+        max_age = TARGET_MAX_AGE[intent]
+        if tech_visible or max_age is None:
+            pay = ZERO
+        else:
+            pay = sum((amt for d, amt in arrears if end_ord - d > max_age), ZERO)
+        paid_i = min(pay, ovd_i)
+        paid_p = pay - paid_i
+        ovd_i -= paid_i
+        ovd_p -= paid_p
+        balance -= paid_p
+        _arrears_pay(arrears, pay)
+
+        # 4. Частичное досрочное погашение
+        if (intent == "0" and not tech_delay and in_schedule and scenario == "base"
+                and balance - ovd_p > 0 and rng.random() < noise.partial_repay_prob):
+            share = D(round(rng.uniform(*noise.partial_repay_share), 6))
+            extra = min(balance - ovd_p, q((balance - ovd_p) * share))
+            balance -= extra
+            paid_p += extra
+            scenario = "partial_repay"
+
+        actual = paid_p + paid_i
+        has_debt = ovd_p > 0 or ovd_i > 0
+        if not has_debt:
+            arrears.clear()
+        dpd = max(0, end_ord - arrears[0][0]) if has_debt and arrears else 0
+        bucket = bucket_for_days(dpd)
+
+        cleared = balance <= EPS and not has_debt
+        if cleared:
+            status, bucket, dpd = "repaid", "0", 0
+            if balance != 0:  # копеечный хвост после округлений
+                paid_p += balance
+                actual += balance
+                balance = ZERO
+        elif bucket == "90+":
+            status = "default"
+            ead = balance + ovd_i
+            months_since_default = 0
+
+        rows.append(_row(loan, ctx, period, mob, bucket, dpd, balance, ovd_p, interest, ovd_i,
+                         sched_payment, actual, paid_p, paid_i, ZERO, ZERO, ZERO, status, scenario, drv))
+        if status == "repaid":
+            break
+        if forced is not None and ORDER[bucket] >= ORDER[forced]:
+            forced = None
+        state = "0" if tech_delay else bucket
+        mob += 1
+
+    return rows
+
+
+def _simulate_policy(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tuple]:
+    """Модель политик оплаты (до change money-driven-delinquency): доли оплаты по intent-бакету,
+    итоговый бакет — по ``bucket_priority``."""
     r = loan.rate_percent / Decimal(100) / Decimal(12)
     A = annuity_payment_decimal(loan.amount, r, loan.term)
     noise = ctx.noise
@@ -267,27 +471,10 @@ def simulate_loan(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tuple]:
         # ------------------------------------------------------------------
         if status == "default":
             months_since_default += 1
+            (balance, ovd_i, recovery_amount, paid_p, paid_i, wo_p, wo_i, status,
+             scenario) = _recovery_month(balance, ovd_i, ead, months_since_default, rec, rng)
             ovd_p = balance  # после дефолта весь долг к оплате
-            outstanding = balance + ovd_i
-            share = D(rec.monthly_recovery_curve[months_since_default - 1])
-            mult = D(round(rng.uniform(*rec.noise_range), 6))
-            recovery_amount = min(outstanding, q(ead * share * mult))
-            paid_i = min(recovery_amount, ovd_i)
-            ovd_i -= paid_i
-            paid_p = recovery_amount - paid_i
-            balance -= paid_p
-            ovd_p = balance
             dpd += days_in_month
-            if balance + ovd_i <= EPS:
-                status, scenario = "repaid", "recovery"
-                wo_p, wo_i = balance, ovd_i
-                balance = ovd_p = ovd_i = ZERO
-            elif months_since_default >= rec.write_off_after_months:
-                status, scenario = "written_off", "write_off"
-                wo_p, wo_i = balance, ovd_i
-                balance = ovd_p = ovd_i = ZERO
-            else:
-                scenario = "recovery"
             rows.append(_row(loan, ctx, period, mob, "90+", dpd, balance, ovd_p, ZERO, ovd_i, ZERO,
                              recovery_amount, paid_p, paid_i, recovery_amount, wo_p, wo_i, status,
                              scenario, drv))
@@ -474,6 +661,11 @@ def _row(loan: LoanInput, ctx: SimContext, period: str, mob: int, bucket: str, d
 # Сборка контекста и прогон портфеля
 # ----------------------------------------------------------------------------
 
+# Матрица модели взносов откалибрована по наблюдаемым roll-rate модели политик (design.md change
+# money-driven-delinquency); матрица ТЗ задаёт intent модели политик
+MATRIX_FILES = {"installments": "migration_matrix_installments.json", "policy": "migration_matrix.json"}
+
+
 def build_context(project_root: Path, batch_id: str, settings: Optional[AppSettings] = None,
                   horizon_end_year: int = 2035) -> SimContext:
     """Загрузить конфиг и справочники и собрать контекст симуляции."""
@@ -505,12 +697,13 @@ def build_context(project_root: Path, batch_id: str, settings: Optional[AppSetti
         crisis_multiplier=coll.intent_worsen_multiplier_2014_2015,
         policy=policy,  # type: ignore[arg-type]
         gamma_macro=settings.sensitivity.gamma_macro,
-        migration=load_migration_matrix(cfg_dir / "migration_matrix.json"),
+        migration=load_migration_matrix(cfg_dir / MATRIX_FILES[coll.payment_model]),
         drivers=drivers,
         noise=load_noise(cfg_dir / "noise_reference.json"),
         recovery=load_recovery(cfg_dir / "recovery_reference.json"),
         batch_id=batch_id,
         max_worsen_steps=coll.max_worsen_steps_per_month,
+        payment_model=coll.payment_model,
     )
 
 
@@ -522,12 +715,13 @@ def loan_rng(seed: int, loan_id: int) -> Random:
 def load_loans(engine: Engine) -> List[LoanInput]:
     with engine.begin() as conn:
         rows = conn.execute(text(
-            "SELECT loan_id, loan_amount, interest_rate, term_months, cohort_month FROM loan_issue ORDER BY loan_id"
+            "SELECT loan_id, loan_amount, interest_rate, term_months, cohort_month, issue_date "
+            "FROM loan_issue ORDER BY loan_id"
         )).all()
     loans = []
-    for loan_id, amount, rate, term, cohort in rows:
+    for loan_id, amount, rate, term, cohort, issued in rows:
         cy, cm = int(str(cohort)[:4]), int(str(cohort)[5:7])
-        loans.append(LoanInput(int(loan_id), q(D(amount)), D(rate), int(term), cy, cm))
+        loans.append(LoanInput(int(loan_id), q(D(amount)), D(rate), int(term), cy, cm, int(str(issued)[8:10])))
     return loans
 
 
