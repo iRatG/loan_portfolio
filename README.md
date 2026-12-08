@@ -31,7 +31,7 @@ python -m credit_simulation.src.main                 # модуль 1: ~70 ты�
 python -m credit_simulation.src.module2_simulator    # модуль 2: ~2 млн строк факта, ~1 мин
 python -m credit_simulation.src.validation           # проверки, отчёт logs/validation_report.json
 python -m credit_simulation.src.analysis_risk_module2 --plots   # CSV и PNG метрик в logs/
-python -m credit_simulation.src.ncl                  # модуль 3: logs/ncl_*.csv, ncl_parameters.json
+python -m credit_simulation.src.ncl                  # модуль 3: таблицы ncl_* в базе и logs/ncl_*.csv, ~25 с
 ```
 
 - Модуль 1 перезаписывает свой пакет выдач (`batch_id`), поэтому повторный запуск даёт ту же базу.
@@ -62,7 +62,7 @@ python -m credit_simulation.src.ncl                  # модуль 3: logs/ncl_
 
 ## Модуль 3: NCL и Cost of Risk
 
-Методология — спека [ncl-cost-of-risk](openspec/specs/ncl-cost-of-risk/spec.md).
+Методология — спека [ncl-cost-of-risk](openspec/specs/ncl-cost-of-risk/spec.md). Результаты пишутся в таблицы `ncl_monthly`, `ncl_annual`, `ncl_parameters` (схема — `sql/create_ncl_tables.sql`) и в `logs/ncl_monthly.csv`, `ncl_annual.csv`, `ncl_parameters.json`. Дашборд и AI-агент читают таблицы.
 
 - **Стадии (прокси IFRS9):** Stage 1 — DPD < 30, Stage 2 — 30–89, Stage 3 — DPD ≥ 90 или дефолт.
 - **PD12 и PD lifetime** по бакетам 0 / 1-30 / 31-60 / 61-90: доля месяцев-наблюдений, после которых кредит впервые дефолтит в течение 12 месяцев или когда-либо (through-the-cycle, окно 2010–2015).
@@ -105,7 +105,7 @@ cd ai_agent && streamlit run app_streamlit_advanced.py                  # http:/
 |---|---|---|
 | ![Выдачи](docs/img/plot_amount_sum.png) | ![PAR](docs/img/risk_plot_par.png) | ![NCL](docs/img/ncl_cor.png) |
 
-**AI-агент** (LangChain): вопрос на русском превращается в SQL, агент выполняет запрос и отвечает текстом. Работает через OpenAI или Anthropic. Ключи хранятся в `ai_agent/.env`: скопируйте `ai_agent/env.example` в `.env` и заполните. Интерфейсы — Streamlit, CLI (`python cli.py`) и пакетный режим (`batch.py`). Примеры вопросов: «Какая доля портфеля в просрочке 30+?», «Динамика PAR30 в 2014–2015». Спека — [ai-sql-agent](openspec/specs/ai-sql-agent/spec.md).
+**AI-агент** (LangChain): вопрос на русском превращается в SQL, агент выполняет запрос и отвечает текстом. Работает через OpenAI или Anthropic. Ключи хранятся в `ai_agent/.env`: скопируйте `ai_agent/env.example` в `.env` и заполните. Интерфейсы — Streamlit, CLI (`python cli.py`) и пакетный режим (`batch.py`). Примеры вопросов: «Какая доля портфеля в просрочке 30+?», «Динамика PAR30 в 2014–2015», «Какой Cost of Risk в 2015 году?». Спека — [ai-sql-agent](openspec/specs/ai-sql-agent/spec.md).
 
 ## Метрики
 
