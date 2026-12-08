@@ -42,6 +42,20 @@ def upsert_macro_log(engine: Engine, rec: MacroLogRecord) -> None:
         )
 
 
+def delete_batch(engine: Engine, batch_id: str) -> int:
+    """Удалить выдачи пакета; если таблица опустела, сбросить нумерацию loan_id."""
+    with engine.begin() as conn:
+        removed = conn.execute(text("DELETE FROM loan_issue WHERE batch_id = :b"), {"b": batch_id}).rowcount
+        left = conn.execute(text("SELECT COUNT(*) FROM loan_issue")).scalar_one()
+        if left == 0:
+            has_seq = conn.execute(
+                text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'")
+            ).scalar_one()
+            if has_seq:
+                conn.execute(text("DELETE FROM sqlite_sequence WHERE name = 'loan_issue'"))
+    return int(removed or 0)
+
+
 def aggregate_report_counts(engine: Engine) -> Dict[str, int]:
     with engine.begin() as conn:
         total = conn.execute(text("SELECT COUNT(*) FROM loan_issue")).scalar_one()
