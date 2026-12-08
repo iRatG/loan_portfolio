@@ -6,7 +6,7 @@
 ## Requirements
 
 ### Requirement: Запуск модуля NCL
-Система SHALL предоставлять команду `python -m credit_simulation.src.ncl` с параметрами `--conn` (по умолчанию `sqlite:///credit_sim.db`), `--outdir` (по умолчанию `logs`), `--start` и `--end` (окно оценки параметров и отчёта, по умолчанию 2010-01 и 2015-12). Команда MUST сохранять `ncl_monthly.csv`, `ncl_annual.csv` и `ncl_parameters.json` в каталог вывода и перезаписывать таблицы `ncl_monthly`, `ncl_annual` и `ncl_parameters` в базе. Если `credit_fact_history` пуста, команда MUST сообщить об этом и не создавать файлов.
+Система SHALL предоставлять команду `python -m credit_simulation.src.ncl` с параметрами `--conn` (по умолчанию `sqlite:///credit_sim.db`), `--outdir` (по умолчанию `logs`), `--start` и `--end` (окно оценки параметров и отчёта, по умолчанию 2010-01 и 2015-12) и флагом `--discount` (дисконтировать ECL по ставке кредита). Команда MUST сохранять `ncl_monthly.csv`, `ncl_annual.csv` и `ncl_parameters.json` в каталог вывода и перезаписывать таблицы `ncl_monthly`, `ncl_annual` и `ncl_parameters` в базе. Если `credit_fact_history` пуста, команда MUST сообщить об этом и не создавать файлов.
 
 #### Scenario: Запуск на сгенерированной базе
 - **WHEN** модули 1 и 2 отработали, и запускается модуль NCL
@@ -47,11 +47,23 @@
 - Stage 2: `PDlife(b) × LGD × EAD_t`;
 - Stage 3, k месяцев после первого дефолта: `max(0, EAD_t − EAD_default × Σ_{j>k} R(j))`.
 
+С флагом `--discount` при месячной ставке кредита `r = interest_rate / 1200` система SHALL дисконтировать ECL:
+- Stage 1 и 2: `PD(b) × LGD_disc(r) × EAD_t × (1+r)^(−τ(b))`, где `LGD_disc(r) = 1 − Σ_j R(j) × (1+r)^(−j)`, а `τ(b)` — среднее время до дефолта бакета для горизонта 12 месяцев (Stage 1) или lifetime (Stage 2);
+- Stage 3: `max(0, EAD_t − EAD_default × Σ_{j>k} R(j) × (1+r)^(−(j−k)))`.
+
 Резерв месяца MUST равняться сумме ECL строк месяца и быть неотрицательным.
 
 #### Scenario: Stage 3 в месяц дефолта
 - **WHEN** кредит дефолтнул с EAD 100 000, а `Σ R(j) = 0.40`
 - **THEN** ECL строки дефолта равен 60 000
+
+#### Scenario: Дисконтирование при нулевой ставке
+- **WHEN** ставка кредита 0
+- **THEN** дисконтированный ECL совпадает с недисконтированным
+
+#### Scenario: Дисконтирование повышает резерв Stage 3
+- **WHEN** ставка кредита 24% годовых, а взыскание ожидается в будущих месяцах
+- **THEN** дисконтированный ECL строки Stage 3 больше недисконтированного
 
 ### Requirement: NCL и Cost of Risk
 Система SHALL считать по месяцам: валовый портфель (сумма `balance_principal`), резерв, списания (`write_off_principal + write_off_interest`), взыскания (`recovery_amount`), provision charge = `Reserve_t − Reserve_{t−1} + списания_t`, Cost of Risk в годовом выражении = `charge_t × 12 / среднее(портфель_{t−1}, портфель_t)`, покрытие = резерв / портфель и доля Stage 3. По годам — сумму charge, списаний и взысканий, средний портфель, `CoR = Σ charge / средний портфель`, `NCL rate = Σ списаний / средний портфель`, резерв и покрытие на конец года.
@@ -61,7 +73,7 @@
 - **THEN** CoR 2014 года = 12%
 
 ### Requirement: Выгрузка параметров
-`ncl_parameters.json` SHALL содержать окно оценки, `PD12` и `PDlife` по бакетам, кривую `R(j)`, LGD и число наблюдений, по которым оценён каждый параметр.
+`ncl_parameters.json` SHALL содержать окно оценки, `PD12` и `PDlife` по бакетам, среднее время до дефолта по бакетам для горизонта 12 месяцев и lifetime, кривую `R(j)`, LGD, признак дисконтирования и число наблюдений, по которым оценён каждый параметр.
 
 #### Scenario: Прозрачность параметров
 - **WHEN** аналитик открывает `ncl_parameters.json`
