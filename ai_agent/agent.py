@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, text
 
 from config import AgentConfig
 from logging_utils import log_agent_interaction, log_sql_event
+from sql_guard import READ_ONLY_MESSAGE, is_read_only_sql, readonly_sqlite_uri
 
 
 class CreditSimulationAgent:
@@ -35,174 +36,97 @@ class CreditSimulationAgent:
     # Детальное описание структуры БД и бизнес-контекста
     DB_CONTEXT = """
     # Структура базы данных NCL Credit Simulation
-    
-    ## Таблицы:
-    
-    ### 1. loan_issue - Выдачи кредитов (Модуль 1)
-    Основная таблица с информацией о выданных кредитах.
-    
-    Поля:
-    - loan_id: Уникальный ID кредита (PRIMARY KEY)
-    - issue_date: Дата выдачи (формат: YYYY-MM-DD)
-    - cohort_month: Месяц когорты для vintage-анализа (YYYY-MM-01)
-    - loan_amount: Сумма кредита в рублях
-    - interest_rate: Годовая процентная ставка (%)
-    - term_months: Срок кредита в месяцах
-    - product_type: Тип продукта (consumer_loan, auto_loan, mortgage и т.д.)
-    
-    Макроэкономические параметры на момент выдачи:
-    - macro_rate_cbr: Ключевая ставка ЦБ РФ (%)
-    - macro_employment_rate: Уровень занятости (%)
-    - macro_unemployment_rate: Уровень безработицы (%)
-    - macro_index: Макроэкономический индекс
-    
-    Сезонные параметры:
-    - season_k_issue: Сезонный коэффициент для интенсивности выдач
-    - season_k_amount: Сезонный коэффициент для суммы выдач
-    - season_period_name: Название сезонного периода
-    
-    Технические поля:
-    - created_at: Timestamp создания записи
-    - batch_id: ID батча генерации данных
-    
-    ### 2. credit_fact_history - Операционный факт (Модуль 2)
-    История платежей и состояния кредитов по месяцам.
-    
-    Поля:
-    - loan_id: ID кредита (FK -> loan_issue)
-    - period_month: Отчетный месяц (YYYY-MM-01)
-    - MOB: Months On Book - месяцев на балансе с момента выдачи
-    
-    Балансы:
-    - balance_principal: Остаток основного долга
-    - overdue_principal: Просроченный основной долг
-    - interest_scheduled: Запланированные проценты
-    - overdue_interest: Просроченные проценты
-    
-    Платежи:
-    - scheduled_payment: Плановый платеж (аннуитет)
-    - actual_payment: Фактически оплаченная сумма
-    
-    Просрочка (DPD - Days Past Due):
-    - DPD_bucket: Корзина просрочки ('0', '1-30', '31-60', '61-90', '90+')
-    - overdue_days: Точное количество дней просрочки
-    
-    Статусы:
-    - status: Текущий статус (Active, Closed, Default)
-    - migration_scenario: Сценарий миграции между бакетами (cure/default)
-    
-    Технические:
-    - created_at: Timestamp
-    - batch_id: ID батча
-    
-    ### 3. macro_params_log - Лог макроэкономических параметров
-    История макропоказателей по месяцам.
-    
-    Поля:
-    - year_month: Месяц (YYYY-MM-01)
-    - rate_cbr: Ключевая ставка ЦБ РФ
-    - employment_rate: Уровень занятости
-    - unemployment_rate: Уровень безработицы
-    - macro_index: Макроэкономический индекс
-    - k_macro_calculated: Расчетный макро-коэффициент
-    - source: Источник данных
-    
-    ## Бизнес-метрики и концепции:
-    
-    ### DPD Buckets (Корзины просрочки):
-    - '0': Нет просрочки (current)
-    - '1-30': Техническая просрочка (1-30 дней)
-    - '31-60': Средняя просрочка (31-60 дней)
-    - '61-90': Серьезная просрочка (61-90 дней)
-    - '90+': Критическая просрочка (более 90 дней)
-    
-    ### PAR (Portfolio At Risk) - Портфель под риском:
-    - PAR30: Доля портфеля (по балансу) с DPD >= 30 дней
-    - PAR60: Доля портфеля с DPD >= 60 дней
-    - PAR90: Доля портфеля с DPD >= 90 дней
-    
-    Формула PAR30:
+    Источник правды о схеме — спека openspec/specs/data-storage, о метриках — openspec/specs/risk-analytics.
+
+    ## Таблицы
+
+    ### 1. loan_issue — выдачи кредитов (модуль 1)
+    - loan_id: ID кредита (PRIMARY KEY)
+    - issue_date: дата выдачи (YYYY-MM-DD)
+    - cohort_month: месяц выдачи для винтажного анализа (YYYY-MM-01)
+    - loan_amount: сумма кредита, руб.
+    - interest_rate: годовая ставка, % (например 18.5)
+    - term_months: срок, мес.
+    - product_type: тип продукта
+    - macro_rate_cbr, macro_employment_rate, macro_unemployment_rate, macro_index: макро на месяц выдачи
+    - season_k_issue, season_k_amount, season_period_name: сезонность выдачи
+    - batch_id, created_at: технические поля
+
+    ### 2. credit_fact_history — помесячная жизнь кредитов (модуль 2)
+    Одна строка на кредит и месяц, от MOB 0 до последней строки со статусом repaid или written_off.
+    - loan_id, MOB (месяцев с выдачи, 0 — месяц выдачи)
+    - period_month: ПОСЛЕДНИЙ день месяца (YYYY-MM-28/29/30/31). Для группировки по месяцу используй substr(period_month, 1, 7).
+    - DPD_bucket: '0', '1-30', '31-60', '61-90', '90+'
+    - overdue_days: DPD — возраст самой старой неоплаченной суммы, дней
+    - balance_principal: весь непогашенный основной долг (включая просроченный) на конец месяца
+    - overdue_principal, overdue_interest: просроченные тело и проценты
+    - interest_scheduled: проценты, начисленные за месяц
+    - scheduled_payment: плановый аннуитет (0 после окончания срока и во взыскании)
+    - actual_payment: всё, что внесено за месяц = paid_principal + paid_interest
+    - paid_principal, paid_interest: погашенные тело и проценты
+    - recovery_amount: взыскание после дефолта
+    - write_off_principal, write_off_interest: списание (через 24 месяца после дефолта)
+    - status: 'active' | 'default' (дефолт и месяцы взыскания) | 'repaid' | 'written_off'. ВСЕ значения в нижнем регистре.
+    - migration_scenario: 'base' | 'early_repay' | 'tech_delay' | 'jump' | 'partial_repay' | 'post_maturity' | 'recovery' | 'write_off'
+    - macro_rate_cbr, macro_employment_rate, season_factor: драйверы месяца
+    - batch_id, created_at: технические поля
+
+    ### 3. macro_params_log — макро по месяцам
+    - year_month (YYYY-MM-01), rate_cbr, employment_rate, unemployment_rate, macro_index, k_macro_calculated, source
+
+    ## Определения метрик
+    - Дефолт: первое попадание кредита в '90+'; дальше статус 'default' до погашения или списания.
+      Первый дефолт кредита — строка с status = 'default' и минимальным MOB.
+    - EAD: balance_principal + overdue_interest в строке первого дефолта.
+    - PAR30/60/90: доля SUM(balance_principal) строк с overdue_days >= 30/60/90 в SUM(balance_principal) месяца.
+    - Стадии IFRS9 (прокси, по балансу): Stage 1 — overdue_days < 30; Stage 2 — 30–89; Stage 3 — 90 и больше.
+    - Cure rate: доля кредитов с бакетом прошлого месяца '1-30'/'31-60'/'61-90', оказавшихся в '0'.
+    - Default rate: первые дефолты месяца / кредиты со статусом 'active' в прошлом месяце.
+    - Vintage PD 12m: доля кредитов когорты (loan_issue.cohort_month) с первым дефолтом при MOB 0–11.
+    - Recovery rate: SUM(recovery_amount) по кредиту / его EAD. LGD = 1 − recovery rate (в данных около 0.6).
+    - Резервы, NCL и Cost of Risk считает модуль 3 (python -m credit_simulation.src.ncl) и пишет в logs/ncl_*.csv; в базе их нет.
+
+    ## Период данных
+    Выдачи 2010-01 … 2015-12 (кризис 2014–2015). Факт продолжается после 2015 года, пока кредиты не закроются;
+    для метрик портфеля ограничивай period_month 2010–2015.
+
+    ## Примеры запросов
+
+    ### Выдачи по месяцам
     ```sql
-    SUM(CASE WHEN DPD_bucket IN ('31-60', '61-90', '90+') THEN balance_principal ELSE 0 END) / 
-    SUM(balance_principal)
+    SELECT substr(issue_date, 1, 7) AS month, COUNT(*) AS loans, ROUND(SUM(loan_amount), 2) AS amount
+    FROM loan_issue GROUP BY month ORDER BY month;
     ```
-    
-    ### IFRS9 Stage Mix (упрощенная прокси-модель):
-    - Stage 1: Performing (DPD = '0')
-    - Stage 2: Underperforming (DPD IN ('1-30', '31-60'))
-    - Stage 3: Non-performing (DPD IN ('61-90', '90+'))
-    
-    ### Cure Rate (Коэффициент оздоровления):
-    Процент кредитов, которые улучшили свой DPD bucket (например, с '1-30' на '0')
-    
-    ### Default Rate (Коэффициент дефолта):
-    Процент кредитов, которые перешли в статус 'Default'
-    
-    ### Roll Rate (Коэффициент перетока):
-    Процент кредитов, которые переходят из одного DPD bucket в следующий (хуже)
-    
-    ### Vintage Analysis (Когортный анализ):
-    Анализ поведения кредитов, выданных в определенный месяц (cohort_month)
-    Позволяет сравнить качество разных когорт.
-    
-    ### MOB (Months On Book):
-    Количество месяцев с момента выдачи кредита.
-    MOB = 0 - месяц выдачи
-    MOB = 1 - первый месяц после выдачи
-    и т.д.
-    
-    ## Период данных:
-    2010-01-01 до 2015-12-31 (включая кризис 2014-2015)
-    
-    ## Важные SQL-паттерны:
-    
-    ### Группировка по месяцам:
+
+    ### PAR30 по месяцам
     ```sql
-    -- Вариант 1: substr
-    SELECT substr(issue_date, 1, 7) as month, COUNT(*) 
-    FROM loan_issue 
-    GROUP BY month;
-    
-    -- Вариант 2: strftime
-    SELECT strftime('%Y-%m', issue_date) as month, COUNT(*) 
-    FROM loan_issue 
-    GROUP BY month;
-    ```
-    
-    ### JOIN таблиц:
-    ```sql
-    SELECT 
-        li.loan_id,
-        li.issue_date,
-        cfh.period_month,
-        cfh.DPD_bucket
-    FROM loan_issue li
-    JOIN credit_fact_history cfh ON li.loan_id = cfh.loan_id
-    WHERE li.issue_date >= '2010-01-01';
-    ```
-    
-    ### Расчет PAR30:
-    ```sql
-    SELECT 
-        period_month,
-        ROUND(100.0 * 
-            SUM(CASE WHEN DPD_bucket IN ('31-60', '61-90', '90+') 
-                THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2
-        ) as PAR30_pct
+    SELECT substr(period_month, 1, 7) AS month,
+           ROUND(100.0 * SUM(CASE WHEN overdue_days >= 30 THEN balance_principal ELSE 0 END)
+                 / NULLIF(SUM(balance_principal), 0), 2) AS par30_pct
     FROM credit_fact_history
-    WHERE status = 'Active'
-    GROUP BY period_month
-    ORDER BY period_month;
+    WHERE period_month <= '2015-12-31'
+    GROUP BY month ORDER BY month;
     ```
-    
-    ## Рекомендации по запросам:
-    1. Всегда проверяй схему таблицы перед запросом
-    2. Используй ROUND(..., 2) для процентов и денежных сумм
-    3. Для дат используй формат ISO: YYYY-MM-DD
-    4. Помни про NULL значения - используй NULLIF и COALESCE
-    5. Для топ-N используй ORDER BY + LIMIT
-    6. Фильтруй только Active кредиты для актуальных метрик
+
+    ### Активные кредиты на конец 2015 года
+    ```sql
+    SELECT COUNT(*) FROM credit_fact_history
+    WHERE status = 'active' AND substr(period_month, 1, 7) = '2015-12';
+    ```
+
+    ### Новые дефолты по годам
+    ```sql
+    SELECT substr(period_month, 1, 4) AS year, COUNT(*) AS new_defaults
+    FROM (SELECT loan_id, MIN(period_month) AS period_month
+          FROM credit_fact_history WHERE status = 'default' GROUP BY loan_id)
+    GROUP BY year ORDER BY year;
+    ```
+
+    ## Рекомендации
+    1. База открыта только на чтение: пиши только SELECT.
+    2. ROUND(..., 2) для процентов и сумм; NULLIF в знаменателе.
+    3. Значения статусов и бакетов — строки в кавычках, в нижнем регистре.
+    4. Для топ-N — ORDER BY + LIMIT.
     """
     
     def __init__(self, config: AgentConfig):
@@ -221,8 +145,8 @@ class CreditSimulationAgent:
         if not Path(config.db_path).exists():
             raise FileNotFoundError(f"База данных не найдена: {config.db_path}")
         
-        # Создание подключения к БД
-        db_uri = f"sqlite:///{config.db_path}"
+        # Подключение к БД только на чтение: запись невозможна ни через модель, ни через run_raw_sql
+        db_uri = readonly_sqlite_uri(config.db_path)
         self.engine = create_engine(db_uri, echo=config.verbose)
         self.db = SQLDatabase(self.engine)
         
@@ -397,6 +321,17 @@ class CreditSimulationAgent:
             Результат выполнения запроса
         """
         self.logger.debug(f"Выполнение raw SQL: {sql}")
+        if not is_read_only_sql(sql):
+            log_sql_event(
+                self.config.history_file,
+                name="raw_sql",
+                sql=sql,
+                success=False,
+                rowcount=0,
+                duration_ms=0.0,
+                error=READ_ONLY_MESSAGE,
+            )
+            raise PermissionError(READ_ONLY_MESSAGE)
         import time
         t0 = time.perf_counter()
         try:

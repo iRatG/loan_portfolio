@@ -24,6 +24,7 @@ import time
 from config import load_config
 from agent import CreditSimulationAgent
 from logging_utils import log_sql_event
+import portfolio_sql
 
 
 st.set_page_config(
@@ -78,17 +79,7 @@ def load_portfolio_overview(_agent):
 @st.cache_data
 def load_dpd_distribution(_agent):
     """Загрузить распределение по DPD."""
-    sql = """
-    SELECT 
-        period_month,
-        DPD_bucket,
-        COUNT(*) as loans_count,
-        ROUND(SUM(balance_principal)/1000000.0, 2) as balance_mln
-    FROM credit_fact_history
-    WHERE lower(status) = 'active'
-    GROUP BY period_month, DPD_bucket
-    ORDER BY period_month, DPD_bucket
-    """
+    sql = portfolio_sql.DPD_DISTRIBUTION
     t0 = time.perf_counter()
     try:
         from sqlalchemy import text
@@ -108,23 +99,7 @@ def load_dpd_distribution(_agent):
 @st.cache_data
 def load_par_metrics(_agent):
     """Загрузить PAR метрики."""
-    sql = """
-    SELECT 
-        period_month,
-        ROUND(100.0 * SUM(CASE WHEN DPD_bucket IN ('31-60', '61-90', '90+') 
-            THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2) as PAR30,
-        ROUND(100.0 * SUM(CASE WHEN DPD_bucket IN ('61-90', '90+') 
-            THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2) as PAR60,
-        ROUND(100.0 * SUM(CASE WHEN DPD_bucket = '90+' 
-            THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2) as PAR90
-    FROM credit_fact_history
-    WHERE lower(status) = 'active'
-    GROUP BY period_month
-    ORDER BY period_month
-    """
+    sql = portfolio_sql.PAR
     t0 = time.perf_counter()
     try:
         from sqlalchemy import text
@@ -144,20 +119,7 @@ def load_par_metrics(_agent):
 @st.cache_data
 def load_stage_mix(_agent):
     """Загрузить IFRS9 Stage Mix."""
-    sql = """
-    SELECT 
-        period_month,
-        ROUND(100.0 * SUM(CASE WHEN DPD_bucket = '0' THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2) as stage1,
-        ROUND(100.0 * SUM(CASE WHEN DPD_bucket IN ('1-30', '31-60') THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2) as stage2,
-        ROUND(100.0 * SUM(CASE WHEN DPD_bucket IN ('61-90', '90+') THEN balance_principal ELSE 0 END) / 
-            NULLIF(SUM(balance_principal), 0), 2) as stage3
-    FROM credit_fact_history
-    WHERE lower(status) = 'active'
-    GROUP BY period_month
-    ORDER BY period_month
-    """
+    sql = portfolio_sql.STAGE_MIX
     t0 = time.perf_counter()
     try:
         from sqlalchemy import text
@@ -177,27 +139,7 @@ def load_stage_mix(_agent):
 @st.cache_data
 def load_cure_default(_agent):
     """Загрузить Cure и Default rates."""
-    sql = """
-    WITH prev_status AS (
-        SELECT 
-            loan_id,
-            period_month,
-            DPD_bucket,
-            LAG(DPD_bucket) OVER (PARTITION BY loan_id ORDER BY period_month) as prev_bucket
-        FROM credit_fact_history
-        WHERE lower(status) = 'active'
-    )
-    SELECT 
-        period_month,
-        ROUND(100.0 * SUM(CASE WHEN prev_bucket IN ('1-30', '31-60', '61-90', '90+') 
-            AND DPD_bucket = '0' THEN 1 ELSE 0 END) / 
-            NULLIF(SUM(CASE WHEN prev_bucket IN ('1-30', '31-60', '61-90', '90+') THEN 1 ELSE 0 END), 0), 2) as cure_rate,
-        ROUND(100.0 * SUM(CASE WHEN lower(status) = 'default' THEN 1 ELSE 0 END) / 
-            NULLIF(COUNT(*), 0), 2) as default_rate
-    FROM credit_fact_history
-    GROUP BY period_month
-    ORDER BY period_month
-    """
+    sql = portfolio_sql.CURE_DEFAULT
     t0 = time.perf_counter()
     try:
         from sqlalchemy import text
@@ -214,10 +156,10 @@ def load_cure_default(_agent):
         sql_simple = """
         SELECT 
             period_month,
-            0 as cure_rate,
-            ROUND(100.0 * SUM(CASE WHEN lower(status) = 'default' THEN 1 ELSE 0 END) / 
-                NULLIF(COUNT(*), 0), 2) as default_rate
+            NULL as cure_rate,
+            NULL as default_rate  -- без оконных функций метрики не считаются
         FROM credit_fact_history
+        WHERE period_month <= '2015-12-31'
         GROUP BY period_month
         ORDER BY period_month
         """
@@ -289,17 +231,7 @@ def load_vintage_analysis(_agent):
 @st.cache_data
 def load_payments(_agent):
     """Загрузить платежную дисциплину и метрики Actual/Scheduled."""
-    sql = """
-    SELECT 
-        period_month,
-        SUM(scheduled_payment) AS scheduled_sum,
-        SUM(actual_payment) AS actual_sum,
-        CASE WHEN SUM(scheduled_payment)=0 THEN 0.0 
-             ELSE ROUND(1.0 * SUM(actual_payment) / NULLIF(SUM(scheduled_payment),0), 4) END AS actual_vs_scheduled
-    FROM credit_fact_history
-    GROUP BY period_month
-    ORDER BY period_month
-    """
+    sql = portfolio_sql.PAYMENTS
     try:
         from sqlalchemy import text
         with _agent.engine.connect() as conn:
@@ -717,8 +649,7 @@ SELECT
     COUNT(*) as count,
     ROUND(SUM(balance_principal)/1000000.0, 2) as balance_mln
 FROM credit_fact_history
-WHERE period_month = (SELECT MAX(period_month) FROM credit_fact_history)
-    AND status = 'Active'
+WHERE substr(period_month, 1, 7) = '2015-12'
 GROUP BY DPD_bucket
 ORDER BY DPD_bucket"""
     }
