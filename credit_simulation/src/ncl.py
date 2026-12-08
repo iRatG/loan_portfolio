@@ -81,6 +81,10 @@ def ym_index(ym: str) -> int:
     return int(y) * 12 + int(m) - 1
 
 
+def index_to_ym(mi: int) -> str:
+    return f"{mi // 12:04d}-{mi % 12 + 1:02d}"
+
+
 def index_to_month(mi: pd.Series) -> pd.Series:
     return pd.to_datetime({"year": mi // 12, "month": mi % 12 + 1, "day": 1})
 
@@ -222,6 +226,61 @@ def run_ncl(df: pd.DataFrame, start: str, end: str) -> dict:
 
 
 # ----------------------------------------------------------------------------
+# Проверка вне выборки
+# ----------------------------------------------------------------------------
+
+class HorizonUnavailable(ValueError):
+    """В данных нет 12 месяцев после даты backtest."""
+
+
+def backtest(df: pd.DataFrame, start: str, end: str, asof: str) -> pd.DataFrame:
+    """PD12, оценённая по данным до ``asof``, против фактических дефолтов следующих 12 месяцев.
+
+    Окно оценки PD — от ``start`` до asof−12 (исход наблюдений полностью виден к asof);
+    LGD — по дефолтам с завершённым к asof взысканием. Для сравнения выводится PD12,
+    оценённая на всём окне ``start`` … ``end`` (in-sample).
+    """
+    t = ym_index(asof)
+    if int(df["mi"].max()) < t + 12:
+        raise HorizonUnavailable(f"В данных нет 12 месяцев после {asof}: последний месяц {index_to_ym(int(df['mi'].max()))}")
+    known = df[df["mi"] <= t]
+    oos = estimate_parameters(known, start, index_to_ym(t - 12))
+    fd_full = first_defaults(df)
+    full = estimate_parameters(df, start, end, fd_full)
+
+    snap = df[(df["mi"] == t) & (df["status"] == "active")]
+    dmi = snap["loan_id"].map(fd_full["default_mi"])
+    defaulted = (dmi > t) & (dmi <= t + 12)
+    pd12 = snap["DPD_bucket"].map(oos.pd12).fillna(0.0)
+    ead_t = snap["balance_principal"] + snap["overdue_interest"]
+    frame = pd.DataFrame({
+        "bucket": snap["DPD_bucket"],
+        "loans": 1,
+        "predicted_defaults": pd12,
+        "actual_defaults": defaulted.astype(int),
+        "predicted_default_ead": pd12 * ead_t,
+        "actual_default_ead": snap["loan_id"].map(fd_full["ead"]).where(defaulted, 0.0),
+        "ead_t": ead_t,
+    })
+    g = frame.groupby("bucket").sum().reindex(PERFORMING_BUCKETS, fill_value=0)
+    g.loc["всего"] = g.sum()
+    g["pd12_out_of_sample"] = [oos.pd12[b] for b in PERFORMING_BUCKETS] + [np.nan]
+    g["pd12_in_sample"] = [full.pd12[b] for b in PERFORMING_BUCKETS] + [np.nan]
+    g["actual_default_rate"] = g["actual_defaults"] / g["loans"].where(g["loans"] > 0)
+    g["actual_to_predicted"] = g["actual_defaults"] / g["predicted_defaults"].where(g["predicted_defaults"] > 0)
+    g["actual_to_predicted_ead"] = g["actual_default_ead"] / g["predicted_default_ead"].where(
+        g["predicted_default_ead"] > 0)
+    g["lgd_out_of_sample"] = oos.lgd
+    g["lgd_in_sample"] = full.lgd
+    g = g.reset_index()
+    g.insert(0, "asof", asof)
+    g["pd_window"] = f"{oos.window_start}..{oos.window_end}"
+    return g[["asof", "bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults",
+              "actual_defaults", "actual_default_rate", "actual_to_predicted", "predicted_default_ead",
+              "actual_default_ead", "actual_to_predicted_ead", "lgd_out_of_sample", "lgd_in_sample", "pd_window"]]
+
+
+# ----------------------------------------------------------------------------
 # Хранение результатов в базе
 # ----------------------------------------------------------------------------
 
@@ -291,12 +350,17 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--outdir", default="logs")
     parser.add_argument("--start", default="2010-01")
     parser.add_argument("--end", default="2015-12")
+    parser.add_argument("--backtest", metavar="YYYY-MM",
+                        help="проверка вне выборки: PD12 по данным до даты против дефолтов следующих 12 мес.")
     args = parser.parse_args(argv)
 
     engine = create_engine(args.conn, future=True)
     df = load_facts(engine)
     if df.empty:
         print("credit_fact_history пуста. Запустите модули 1 и 2.")
+        return
+    if args.backtest:
+        run_backtest_cli(df, args)
         return
     res = run_ncl(df, args.start, args.end)
     out = Path(args.outdir)
@@ -313,6 +377,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     cols = ["year", "cor", "ncl_rate", "coverage_end", "stage3_share_end", "new_defaults"]
     print(res["annual"][cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
     print(f"Сохранено в {out} и в таблицы {', '.join(NCL_TABLES)}")
+
+
+def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace) -> None:
+    try:
+        bt = backtest(df, args.start, args.end, args.backtest)
+    except HorizonUnavailable as exc:
+        print(f"Горизонт проверки недоступен. {exc}")
+        return
+    out = Path(args.outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    bt.to_csv(out / "ncl_backtest.csv", index=False)
+    cols = ["bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults", "actual_defaults",
+            "actual_to_predicted", "actual_to_predicted_ead"]
+    print(f"Backtest на {args.backtest}: PD по окну {bt['pd_window'].iloc[0]}, "
+          f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%})")
+    print(bt[cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print("Сохранено в", out / "ncl_backtest.csv")
 
 
 if __name__ == "__main__":
