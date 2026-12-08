@@ -336,7 +336,7 @@ def scen(weights=(0.6, 0.3, 0.1), shifts=(0.0, 5.0, -2.0), bounds=(0.25, 4.0)):
 def fl_dict(beta, z_mean=10.0, **kw):
     sc = scen(**kw)
     return {"driver": "rate_cbr", "horizon_months": 12, "beta": beta, "z_mean": z_mean, "months": 12,
-            "multiplier_bounds": list(sc.multiplier_bounds), "scenarios": [s.dict() for s in sc.scenarios]}
+            "multiplier_bounds": list(sc.multiplier_bounds), "scenarios": [s.model_dump() for s in sc.scenarios]}
 
 
 def test_forward_average():

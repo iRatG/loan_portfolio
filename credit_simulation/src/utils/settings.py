@@ -1,4 +1,4 @@
-"""Pydantic-модели конфигурации и справочников (Pydantic v1).
+"""Pydantic-модели конфигурации и справочников (Pydantic v2).
 
 Требования к валидации — спека ``data-storage`` (openspec).
 """
@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Dict, List, Literal, Tuple
 
-from pydantic import BaseModel, Field, root_validator, validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 BUCKETS = ("0", "1-30", "31-60", "61-90", "90+")
 
@@ -29,7 +29,8 @@ class CollectionsSettings(BaseModel):
     max_worsen_steps_per_month: int = Field(1, ge=0)
     payment_policy_by_bucket: Dict[str, List[float]]
 
-    @validator("p_cure_by_bucket")
+    @field_validator("p_cure_by_bucket")
+    @classmethod
     def cure_probs(cls, v: Dict[str, float]) -> Dict[str, float]:
         _check_bucket_keys(v, "p_cure_by_bucket")
         for b, p in v.items():
@@ -37,7 +38,8 @@ class CollectionsSettings(BaseModel):
                 raise ValueError(f"p_cure_by_bucket[{b}] = {p} вне [0, 1]")
         return v
 
-    @validator("payment_policy_by_bucket")
+    @field_validator("payment_policy_by_bucket")
+    @classmethod
     def policies(cls, v: Dict[str, List[float]]) -> Dict[str, List[float]]:
         _check_bucket_keys(v, "payment_policy_by_bucket")
         for b, fr in v.items():
@@ -54,11 +56,11 @@ class SimulationSettings(BaseModel):
     base_monthly_issuance: int = Field(..., ge=0)
     random_seed: int
 
-    @root_validator(skip_on_failure=True)
-    def years(cls, values: dict) -> dict:
-        if values["start_year"] > values["end_year"]:
+    @model_validator(mode="after")
+    def years(self) -> "SimulationSettings":
+        if self.start_year > self.end_year:
             raise ValueError("start_year must be <= end_year")
-        return values
+        return self
 
 
 class LoanParameters(BaseModel):
@@ -110,18 +112,21 @@ class NoiseSettings(BaseModel):
     partial_repay_share: Tuple[float, float] = (0.05, 0.30)
     shock_multiplier: float = Field(1.0, ge=1.0)
 
-    @validator("tech_delay_prob", "jump_to_delinquency_prob", "full_early_repay_prob", "partial_repay_prob")
-    def probs(cls, v: float, field) -> float:  # type: ignore[no-untyped-def]
-        return _prob(v, field.name)
+    @field_validator("tech_delay_prob", "jump_to_delinquency_prob", "full_early_repay_prob", "partial_repay_prob")
+    @classmethod
+    def probs(cls, v: float, info: ValidationInfo) -> float:
+        return _prob(v, str(info.field_name))
 
-    @validator("tech_delay_days")
+    @field_validator("tech_delay_days")
+    @classmethod
     def delay_days(cls, v: Tuple[int, int]) -> Tuple[int, int]:
         lo, hi = v
         if not 1 <= lo <= hi <= 30:
             raise ValueError("tech_delay_days: нужно 1 <= min <= max <= 30")
         return v
 
-    @validator("partial_repay_share")
+    @field_validator("partial_repay_share")
+    @classmethod
     def share(cls, v: Tuple[float, float]) -> Tuple[float, float]:
         lo, hi = v
         if not 0.0 < lo <= hi <= 1.0:
@@ -136,23 +141,27 @@ class RecoverySettings(BaseModel):
     monthly_recovery_curve: List[float]
     noise_range: Tuple[float, float] = (1.0, 1.0)
 
-    @validator("monthly_recovery_curve", each_item=True)
-    def curve_items(cls, v: float) -> float:
-        return _prob(v, "monthly_recovery_curve[i]")
+    @field_validator("monthly_recovery_curve")
+    @classmethod
+    def curve_items(cls, v: List[float]) -> List[float]:
+        for i, x in enumerate(v):
+            _prob(x, f"monthly_recovery_curve[{i}]")
+        return v
 
-    @validator("noise_range")
+    @field_validator("noise_range")
+    @classmethod
     def noise(cls, v: Tuple[float, float]) -> Tuple[float, float]:
         lo, hi = v
         if not 0.0 <= lo <= hi:
             raise ValueError("noise_range: нужно 0 <= min <= max")
         return v
 
-    @root_validator(skip_on_failure=True)
-    def curve_len(cls, values: dict) -> dict:
-        n, curve = values["write_off_after_months"], values["monthly_recovery_curve"]
+    @model_validator(mode="after")
+    def curve_len(self) -> "RecoverySettings":
+        n, curve = self.write_off_after_months, self.monthly_recovery_curve
         if len(curve) != n:
             raise ValueError(f"monthly_recovery_curve: длина {len(curve)} != write_off_after_months {n}")
-        return values
+        return self
 
 
 def load_noise(path: Path) -> NoiseSettings:
@@ -179,7 +188,8 @@ class ScenarioSettings(BaseModel):
     multiplier_bounds: Tuple[float, float] = (0.25, 4.0)
     scenarios: List[MacroScenario]
 
-    @validator("scenarios")
+    @field_validator("scenarios")
+    @classmethod
     def weights_sum_to_one(cls, v: List[MacroScenario]) -> List[MacroScenario]:
         if not v:
             raise ValueError("нужен хотя бы один сценарий")
@@ -190,7 +200,8 @@ class ScenarioSettings(BaseModel):
             raise ValueError(f"сумма весов сценариев = {total}, должна быть 1")
         return v
 
-    @validator("multiplier_bounds")
+    @field_validator("multiplier_bounds")
+    @classmethod
     def bounds(cls, v: Tuple[float, float]) -> Tuple[float, float]:
         if not 0 < v[0] <= 1.0 <= v[1]:
             raise ValueError("multiplier_bounds: нужно 0 < нижняя ≤ 1 ≤ верхняя")

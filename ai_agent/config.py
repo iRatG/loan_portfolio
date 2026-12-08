@@ -1,16 +1,18 @@
 """
 Конфигурация AI-агента.
 
-Загружает настройки из .env файла с валидацией через Pydantic.
+Загружает настройки из .env файла и переменных окружения с валидацией через Pydantic v2
+(pydantic-settings): имя переменной = имя поля без учёта регистра, например OPENAI_MODEL.
 """
 
 import os
 from pathlib import Path
 from typing import Optional, Literal
-from pydantic import BaseModel, Field, validator
+from pydantic import Field, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class AgentConfig(BaseModel):
+class AgentConfig(BaseSettings):
     """Конфигурация AI-агента."""
     
     # OpenAI настройки
@@ -85,15 +87,14 @@ class AgentConfig(BaseModel):
         description="Режим отладки"
     )
     
-    class Config:
-        """Настройки Pydantic."""
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        case_sensitive = False
-    
-    @validator("llm_provider")
-    def validate_provider_has_key(cls, v, values):
+    # .env читает load_config (python-dotenv) до создания объекта; здесь — только окружение
+    model_config = SettingsConfigDict(case_sensitive=False, extra="ignore")
+
+    @field_validator("llm_provider")
+    @classmethod
+    def validate_provider_has_key(cls, v, info: ValidationInfo):
         """Проверить, что для выбранного провайдера есть API ключ."""
+        values = info.data
         if v == "openai" and not values.get("openai_api_key"):
             # Проверим переменную окружения
             if not os.getenv("OPENAI_API_KEY"):
@@ -103,7 +104,8 @@ class AgentConfig(BaseModel):
                 raise ValueError("Для провайдера 'anthropic' требуется ANTHROPIC_API_KEY")
         return v
     
-    @validator("db_path")
+    @field_validator("db_path")
+    @classmethod
     def validate_db_exists(cls, v):
         """Проверить существование базы данных."""
         # Разрешить относительные пути
