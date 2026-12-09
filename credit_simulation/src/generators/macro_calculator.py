@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 from dataclasses import dataclass
@@ -30,80 +31,73 @@ def month_key(y: int, m: int) -> str:
     return f"{y:04d}-{m:02d}-01"
 
 
-def load_macro_reference(path: Path) -> Dict[str, MacroParams]:
+# Поля с годовыми якорями (линейная интерполяция по месяцам, края держатся).
+ANCHOR_FIELDS = ("employment_rate", "unemployment_rate", "macro_index")
+RATE_KINDS = ("repo_1w_min", "key_rate", "scenario")
+
+
+def load_macro_reference(path: Path) -> Dict:
+    """Справочник как есть: блок ``rate_cbr`` (точки изменения ставки) и ``macro_data`` (годовые якоря)."""
     with path.open("r", encoding="utf-8") as f:
-        raw = json.load(f)
-    anchors: Dict[str, MacroParams] = {}
-    for rec in raw.get("macro_data", []):
-        y = int(rec["year"]) ; m = int(rec["month"])
-        anchors[month_key(y, m)] = MacroParams(
-            rate_cbr=float(rec["rate_cbr"]),
-            employment_rate=float(rec["employment_rate"]),
-            unemployment_rate=float(rec["unemployment_rate"]),
-            macro_index=float(rec["macro_index"]),
-        )
-    return anchors
+        return json.load(f)
 
 
-def interpolate_monthly_macro(
-    anchors: Dict[str, MacroParams], start_year: int, end_year: int
-) -> Dict[str, MacroParams]:
-    # Build time grid
-    grid: List[Tuple[str, int]] = []
-    idx = 0
-    for y in range(start_year, end_year + 1):
-        for m in range(1, 13):
-            grid.append((month_key(y, m), idx))
-            idx += 1
-
-    # Collect anchor indices and values
-    if not anchors:
-        raise ValueError("No macro anchors provided")
-
-    keys_sorted = sorted(anchors.keys())
-    anchor_indices = []
-    values_rate: List[float] = []
-    values_emp: List[float] = []
-    values_unemp: List[float] = []
-    values_macro: List[float] = []
-
-    key_to_idx = {k: i for k, i in grid}
-
-    for k in keys_sorted:
-        if k in key_to_idx:
-            anchor_indices.append(key_to_idx[k])
-            mp = anchors[k]
-            values_rate.append(mp.rate_cbr)
-            values_emp.append(mp.employment_rate)
-            values_unemp.append(mp.unemployment_rate)
-            values_macro.append(mp.macro_index)
-
-    if not anchor_indices:
-        raise ValueError("Anchors do not overlap simulation period")
-
-    x = np.array([i for _, i in grid], dtype=float)
-    xa = np.array(anchor_indices, dtype=float)
-
-    def interp(vals: List[float]) -> np.ndarray:
-        va = np.array(vals, dtype=float)
-        # Linear interpolation with edge fill
-        result = np.interp(x, xa, va)
-        return result
-
-    rate = interp(values_rate)
-    emp = interp(values_emp)
-    unemp = interp(values_unemp)
-    macro = interp(values_macro)
-
-    out: Dict[str, MacroParams] = {}
-    for (k, i) in grid:
-        out[k] = MacroParams(
-            rate_cbr=float(rate[i]),
-            employment_rate=float(emp[i]),
-            unemployment_rate=float(unemp[i]),
-            macro_index=float(macro[i]),
-        )
+def rate_changes(raw: Dict) -> List[Tuple[date, float]]:
+    """Точки изменения ставки ЦБ: (дата вступления в силу, % годовых), по возрастанию даты."""
+    out: List[Tuple[date, float]] = []
+    for rec in raw["rate_cbr"]["changes"]:
+        if rec["kind"] not in RATE_KINDS:
+            raise ValueError(f"Неизвестный вид ставки: {rec['kind']}")
+        out.append((date.fromisoformat(rec["date"]), float(rec["value"])))
+    if [d for d, _ in out] != sorted(d for d, _ in out):
+        raise ValueError("Точки изменения ставки ЦБ должны идти по возрастанию даты")
     return out
+
+
+def monthly_average_rate(
+    changes: List[Tuple[date, float]], start_year: int, end_year: int, start_month: int = 1
+) -> Dict[str, float]:
+    """Ставка месяца — среднее по календарным дням значения, действовавшего в каждый день."""
+    if not changes:
+        raise ValueError("Нет точек изменения ставки ЦБ")
+    out: Dict[str, float] = {}
+    for y in range(start_year, end_year + 1):
+        for m in range(start_month if y == start_year else 1, 13):
+            first = date(y, m, 1)
+            if first < changes[0][0]:
+                raise ValueError(f"Ставка ЦБ на {first} не задана: первая точка {changes[0][0]}")
+            days = calendar.monthrange(y, m)[1]
+            total = 0.0
+            for d in range(1, days + 1):
+                day = date(y, m, d)
+                total += next(v for dt, v in reversed(changes) if dt <= day)
+            out[month_key(y, m)] = total / days
+    return out
+
+
+def interpolate_anchors(
+    anchors: List[Dict], fields: Tuple[str, ...], start_year: int, end_year: int
+) -> Dict[str, Dict[str, float]]:
+    """Линейная интерполяция годовых якорей по месяцам; до первого и после последнего — значение края."""
+    grid = [month_key(y, m) for y in range(start_year, end_year + 1) for m in range(1, 13)]
+    x = np.arange(len(grid), dtype=float)
+    pos = {k: i for i, k in enumerate(grid)}
+    series: Dict[str, np.ndarray] = {}
+    for f in fields:
+        pts = sorted((month_key(int(r["year"]), int(r["month"])), float(r[f])) for r in anchors if f in r)
+        inside = [(pos[k], v) for k, v in pts if k in pos]
+        if not inside:
+            raise ValueError(f"Якоря поля {f} не пересекаются с периодом {start_year}–{end_year}")
+        series[f] = np.interp(x, [i for i, _ in inside], [v for _, v in inside])
+    return {k: {f: float(series[f][i]) for f in fields} for i, k in enumerate(grid)}
+
+
+def load_monthly_macro(path: Path, start_year: int, end_year: int) -> Dict[str, MacroParams]:
+    """Помесячные макропараметры: ставка ЦБ по точкам изменения cbr.ru, остальное — по годовым якорям."""
+    raw = load_macro_reference(path)
+    rate = monthly_average_rate(rate_changes(raw), start_year, end_year)
+    other = interpolate_anchors(raw.get("macro_data", []), ANCHOR_FIELDS, start_year, end_year)
+    return {k: MacroParams(rate_cbr=rate[k], **other[k]) for k in other}
 
 
 def load_season_reference(path: Path) -> List[Dict]:
