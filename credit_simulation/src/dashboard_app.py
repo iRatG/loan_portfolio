@@ -111,12 +111,11 @@ def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -
         columns=[{"name": names[c], "id": c} for c in ann.columns], data=ann.to_dict("records"),
         style_cell={"textAlign": "right"}, style_table={"marginBottom": "16px"},
     )
-    param_rows = [{"bucket": b, "pd12": round(p.pd12[b] * 100, 2), "pdl": round(p.pd_lifetime[b] * 100, 2),
-                   "n": p.pd_observations[b]} for b in ncl.PERFORMING_BUCKETS]
     param_table = dash_table.DataTable(
         columns=[{"name": "Бакет", "id": "bucket"}, {"name": "PD12, %", "id": "pd12"},
-                 {"name": "PD lifetime, %", "id": "pdl"}, {"name": "Наблюдений", "id": "n"}],
-        data=param_rows, style_cell={"textAlign": "right"},
+                 {"name": "PD lifetime, %", "id": "pdl"}, {"name": "Коэф. EAD 12 мес.", "id": "f12"},
+                 {"name": "Коэф. EAD lifetime", "id": "fl"}, {"name": "Наблюдений", "id": "n"}],
+        data=param_rows(p), style_cell={"textAlign": "right"},
     )
     return [
         html.P("Модуль 3: резерв ECL по стадиям IFRS9 (прокси), Cost of Risk = (Δрезерва + списания) / "
@@ -128,9 +127,26 @@ def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -
         html.P(f"LGD = {p.lgd:.1%} по {p.defaults_for_lgd} закрытым дефолтам; "
                f"кривая взыскания — {len(p.recovery_curve)} мес.; "
                f"ECL {'дисконтирован по ставке кредита' if p.discounted else 'без дисконтирования'}."),
+        html.P(lgd_text(p)),
         html.P(forward_looking_text(p)),
         param_table,
     ]
+
+
+def param_rows(p: ncl.RiskParameters) -> list:
+    """Строки таблицы параметров: PD и коэффициенты EAD по бакетам (аудит У5)."""
+    return [{"bucket": b, "pd12": round(p.pd12[b] * 100, 2), "pdl": round(p.pd_lifetime[b] * 100, 2),
+             "f12": round(p.ead_factor12.get(b, 1.0), 3), "fl": round(p.ead_factor_lifetime.get(b, 1.0), 3),
+             "n": p.pd_observations[b]} for b in ncl.PERFORMING_BUCKETS]
+
+
+def lgd_text(p: ncl.RiskParameters) -> str:
+    """LGD по году дефолта (в скобках — число дефолтов с завершённым взысканием)."""
+    if not p.lgd_by_year:
+        return "LGD по году дефолта не оценён."
+    years = ", ".join(f"{y}: {v:.1%} ({p.lgd_by_year_obs.get(y, 0)})" for y, v in sorted(p.lgd_by_year.items()))
+    return (f"LGD по году дефолта: {years}. В ECL входит LGD окна; коэффициент EAD — EAD при дефолте / "
+            f"EAD строки (погашение до дефолта).")
 
 
 def forward_looking_text(p: ncl.RiskParameters) -> str:

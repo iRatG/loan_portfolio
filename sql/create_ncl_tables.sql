@@ -33,9 +33,10 @@ CREATE TABLE IF NOT EXISTS ncl_annual (
     ncl_rate REAL                    -- Σ списаний / средний портфель
 );
 CREATE TABLE IF NOT EXISTS ncl_parameters (
-    parameter TEXT NOT NULL,         -- pd12 | pd_lifetime | recovery | lgd | window_start | window_end
-    key TEXT NOT NULL,               -- бакет | месяц j после дефолта | all | месяц окна YYYY-MM
+    parameter TEXT NOT NULL,         -- pd12 | pd_lifetime | ttd12 | ttd_lifetime | recovery | lgd | lgd_year |
+                                     -- ead_factor12 | ead_factor_lifetime | *_seg | window_start | window_end | fl_*
+    key TEXT NOT NULL,               -- бакет | сегмент бакет|MOB | месяц j после дефолта | год | all | месяц окна YYYY-MM
     value REAL,
-    observations INTEGER,            -- строк (PD) или дефолтов (LGD), на которых оценён параметр
+    observations INTEGER,            -- строк (PD), дефолтов (LGD) или дефолтных строк (коэф. EAD)
     PRIMARY KEY (parameter, key)
 );
