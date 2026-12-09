@@ -86,11 +86,15 @@ q("B2. Первый дефолт раньше, чем через 91 день о�
 WITH f AS (SELECT loan_id, MIN(period_month) pm FROM credit_fact_history WHERE status='default' GROUP BY loan_id)
 SELECT COUNT(*) FROM f JOIN loan_issue l USING(loan_id) WHERE julianday(f.pm)-julianday(l.issue_date) < 91""")
 
-q("B3. Последний плановый месяц (бакет 0): платёж / аннуитет", """
+# Модель взносов: последний взнос — в MOB = срок. Берём кредиты без долга на начало месяца, иначе платёж
+# включает погашение просрочки (cure), а не балун. Колонки: всего, платежей > 1.5 A, средний и максимальный платёж / A.
+q("B3. Последний плановый взнос (бакет 0 → 0, без долга на начало): платёж / аннуитет", """
 SELECT COUNT(*), SUM(h.actual_payment > 1.5*h.scheduled_payment), ROUND(AVG(h.actual_payment/h.scheduled_payment),3),
        ROUND(MAX(h.actual_payment/h.scheduled_payment),2)
 FROM credit_fact_history h JOIN loan_issue l USING(loan_id)
-WHERE h.MOB=l.term_months-1 AND h.scheduled_payment>0 AND h.migration_scenario='base' AND h.DPD_bucket='0'""")
+JOIN credit_fact_history p ON p.loan_id=h.loan_id AND p.MOB=h.MOB-1
+WHERE h.MOB=l.term_months AND h.scheduled_payment>0 AND h.migration_scenario='base' AND h.DPD_bucket='0'
+  AND p.DPD_bucket='0' AND p.overdue_principal=0 AND p.overdue_interest=0""")
 
 q("B4. Эмпирический переход из '0' в худший бакет по годам (матрица: 3.5/3/4/5/8/10%)", """
 SELECT substr(h.period_month,1,4) y, ROUND(AVG(h.DPD_bucket<>'0'),4), COUNT(*)
