@@ -727,3 +727,112 @@ def test_annual_average_is_mean_of_monthly_averages_with_prior_month():
     assert a["cor"] == pytest.approx(a["provision_charge"] / expected)
     m = res["monthly"]
     assert m["cor_annualized"].iloc[0] == pytest.approx(m["provision_charge"].iloc[0] * 12 / ((g[0] + g[1]) / 2))
+
+
+# ----------------------------------------------------------------------------
+# Аудит У5: EAD на дату дефолта (амортизация) и LGD по годам дефолта
+# ----------------------------------------------------------------------------
+
+def amortizing_fixture():
+    """Кредит 1 гасится 10 000 → 9 000 → 8 000 и дефолтит с EAD 7 500; кредит 2 живёт без дефолта."""
+    rows = [row(1, "2012-01", 1, bal=10_000.0), row(1, "2012-02", 2, bal=9_000.0),
+            row(1, "2012-03", 3, bucket="1-30", days=10, bal=8_000.0),
+            row(1, "2012-04", 4, bucket="90+", status="default", days=95, bal=7_000.0, oi=500.0),
+            row(1, "2012-05", 5, bucket="90+", status="written_off", days=125, bal=0.0, rec=3_000.0,
+                wo_p=4_000.0, wo_i=500.0)]
+    for i, ym in enumerate(months(2012, 1, 5), start=1):
+        rows.append(row(2, ym, i, bal=5_000.0))
+    return make_df(rows)
+
+
+def test_ead_factor_estimated_from_defaulting_rows():
+    df = amortizing_fixture()
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12")
+    # бакет "0": строки 10 000 и 9 000 кредита 1 дефолтят с EAD 7 500 → 15 000 / 19 000
+    assert p.ead_factor12["0"] == pytest.approx(15_000 / 19_000)
+    assert p.ead_factor_lifetime["0"] == pytest.approx(15_000 / 19_000)
+    assert p.ead_factor12["1-30"] == pytest.approx(7_500 / 8_000)
+    # без дефолтов в бакете — коэффициент 1 (EAD не меняется)
+    assert p.ead_factor12["61-90"] == 1.0
+    # сегменты меньше порога не хранятся
+    assert p.ead_factor12_segments == {}
+
+
+def test_ecl_uses_ead_factor():
+    df = amortizing_fixture()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd)
+    e = ncl.compute_ecl(df, p, fd)
+    r = df.reset_index(drop=True)
+    i = int(r.index[(r["loan_id"] == 1) & (r["MOB"] == 1)][0])
+    assert e["ecl"].iloc[i] == pytest.approx(p.pd12["0"] * p.lgd * 10_000 * p.ead_factor12["0"])
+    # без оценённых коэффициентов — прежняя формула (EAD на дату отчёта)
+    plain = ncl.RiskParameters(**{**p.__dict__, "ead_factor12": {}, "ead_factor_lifetime": {}})
+    e0 = ncl.compute_ecl(df, plain, fd)
+    assert e0["ecl"].iloc[i] == pytest.approx(p.pd12["0"] * p.lgd * 10_000)
+    # дисконтированный вариант тоже умножает EAD на коэффициент
+    zero = ncl.compute_ecl(df, p, fd, pd.Series({1: 0.0, 2: 0.0}))
+    assert zero["ecl"].tolist() == pytest.approx(e["ecl"].tolist())
+
+
+def test_ead_factor_by_segment_with_fallback():
+    df = amortizing_fixture()
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12")
+    p.ead_factor12_segments = {"0|0-6": 0.5}
+    f12, fl = ncl.row_ead_factor(df, p)
+    r = df.reset_index(drop=True)
+    zero = (r["DPD_bucket"] == "0").to_numpy()
+    assert f12[zero].tolist() == pytest.approx([0.5] * int(zero.sum()))
+    assert fl[zero].tolist() == pytest.approx([p.ead_factor_lifetime["0"]] * int(zero.sum()))
+
+
+def test_lgd_by_default_year():
+    rows = []
+    for loan, (ym, rec) in enumerate((("2012-03", 400.0), ("2012-06", 200.0), ("2013-02", 100.0)), start=1):
+        y, m = map(int, ym.split("-"))
+        nxt = f"{y}-{m + 1:02d}"
+        rows.append(row(loan, ym, 5, bucket="90+", status="default", days=95, bal=1_000.0))
+        rows.append(row(loan, nxt, 6, bucket="90+", status="written_off", days=125, bal=0.0, rec=rec,
+                        wo_p=1_000.0 - rec))
+    # открытое взыскание в оценку не входит
+    rows.append(row(9, "2013-05", 5, bucket="90+", status="default", days=95, bal=1_000.0))
+    p = ncl.estimate_parameters(make_df(rows), "2012-01", "2013-12")
+    assert p.lgd_by_year == pytest.approx({"2012": 0.7, "2013": 0.9})
+    assert p.lgd_by_year_obs == {"2012": 2, "2013": 1}
+
+
+def test_parameters_roundtrip_with_ead_factor_and_lgd_by_year(tmp_path):
+    from sqlalchemy import create_engine
+    df = amortizing_fixture()
+    res = ncl.run_ncl(df, "2012-01", "2012-12")
+    res["parameters"].ead_factor12_segments = {"0|0-6": 0.9}
+    res["parameters"].ead_factor_lifetime_segments = {"0|0-6": 0.7}
+    engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ncl.save_results(engine, res)
+    loaded = ncl.load_results(engine)["parameters"]
+    assert loaded == res["parameters"]
+    assert loaded.lgd_by_year == {"2012": pytest.approx(0.6)}
+
+
+def test_backtest_predicted_ead_uses_factor_and_reports_actual_lgd():
+    raw = backtest_rows()
+    # кредиты 11–13 амортизируются до дефолта: EAD при дефолте вдвое меньше среднего остатка
+    for loan in (11, 12, 13):
+        m = raw["loan_id"] == loan
+        raw.loc[m & (raw["status"] == "active"), "balance_principal"] = 1_000.0
+        raw.loc[m & (raw["status"] == "default"), "balance_principal"] = 500.0
+    bt = ncl.backtest(ncl.prepare(raw), "2011-01", "2013-12", "2012-12").set_index("bucket")
+    zero = bt.loc["0"]
+    assert zero["ead_factor12"] == pytest.approx(0.5)
+    assert zero["predicted_default_ead"] == pytest.approx(zero["predicted_defaults"] * 0.5 * 1_000.0)
+    # взыскание по дефолтам горизонта не завершено → фактический LGD не определён
+    assert np.isnan(zero["lgd_actual"])
+
+
+def test_dashboard_shows_lgd_by_year_and_ead_factor():
+    from credit_simulation.src.dashboard_app import lgd_text, param_rows
+    p = ncl.estimate_parameters(amortizing_fixture(), "2012-01", "2012-12")
+    assert "2012: 60.0% (1)" in lgd_text(p)
+    rows = {r["bucket"]: r for r in param_rows(p)}
+    assert rows["0"]["f12"] == pytest.approx(round(15_000 / 19_000, 3))
+    assert rows["61-90"]["fl"] == 1.0

@@ -150,6 +150,8 @@ class RecoverySettings(BaseModel):
     write_off_after_months: int = Field(..., ge=1)
     monthly_recovery_curve: List[float]
     noise_range: Tuple[float, float] = (1.0, 1.0)
+    # Эластичность взыскания по макрострессу: доля взыскания месяца × k_macro^(−η); 0 — без макро (аудит У5)
+    macro_elasticity: float = Field(0.0, ge=0.0, le=10.0)
 
     @field_validator("monthly_recovery_curve")
     @classmethod
