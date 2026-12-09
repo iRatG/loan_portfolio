@@ -162,8 +162,10 @@ def forward_looking_text(p: ncl.RiskParameters) -> str:
     clip = ""
     if fl.get("z_min") is not None and fl.get("z_max") is not None:
         clip = f"; ставка сценария ограничена диапазоном окна оценки {fl['z_min']:.2f}–{fl['z_max']:.2f}"
+    lgd = (f" LGD — по дефолтам последних {fl['lgd_recent_months']} мес. на месяц расчёта."
+           if fl.get("lgd_recent_months") else " LGD — по окну оценки (TTC).")
     return (f"PD с прогнозной поправкой: β = {fl['beta']:.3f}{shrink} на 1 п.п. ставки ЦБ, z̄ = {fl['z_mean']:.2f}{clip}; "
-            f"сценарии: {sc}.")
+            f"сценарии: {sc}.{lgd}")
 
 
 def build_app(conn: str, cfg_path: Path) -> dash.Dash:
