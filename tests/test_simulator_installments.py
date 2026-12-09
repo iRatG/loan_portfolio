@@ -155,3 +155,67 @@ def test_invariants_on_project_config():
                 defaulted = True
                 first_defaults += 1
     assert first_defaults > 0
+
+
+# ----------------------------------------------------------------------------
+# График и очерёдность (аудит У1, У2, У3)
+# ----------------------------------------------------------------------------
+
+def not_due(r):
+    return col(r, "balance_principal") - col(r, "overdue_principal")
+
+
+def test_plan_principal_does_not_depend_on_arrears():
+    """У1: непросроченное тело идёт по тому же графику, что у кредита без просрочки."""
+    clean = run(ictx(), iloan(day=10))
+    late = run(ictx(chain(b0="1-30", b1_30="31-60", b31_60="1-30", b61_90="0")), iloan(day=10))
+    for c, r in zip(clean[:12], late[:12]):
+        assert not_due(r) == pytest.approx(not_due(c), abs=0.02)
+    assert_money_conserved(late, 120000)
+
+
+def test_interest_on_overdue_principal_is_separate():
+    """У1: проценты периода = проценты на непросроченное тело + проценты на просроченное тело."""
+    clean = run(ictx(), iloan(day=10))
+    rows = run(ictx(chain(b0="1-30", b1_30="1-30")), iloan(day=10))
+    for k in range(2, 6):
+        days = (date(2011, 3 + k, 10) - date(2011, 2 + k, 10)).days
+        extra = col(rows[k - 1], "overdue_principal") * 0.12 * days / 365
+        assert col(rows[k], "interest_scheduled") == pytest.approx(col(clean[k], "interest_scheduled") + extra, abs=0.02)
+
+
+def test_last_installment_is_not_a_balloon():
+    """У1: заёмщик, всё время державший один взнос неоплаченным, платит последний взнос около A."""
+    rows = run(ictx(chain(b0="1-30", b1_30="1-30")), iloan(day=10))
+    a = float(m2.annuity_payment_decimal(Decimal(120000), Decimal("0.01"), 12))
+    last = rows[12]
+    assert col(last, "MOB") == 12
+    # в MOB 12 наступает последний взнос; неоплаченным остаётся только он (≈ A, без накопленного балуна)
+    assert debt(last) == pytest.approx(a, rel=0.03)
+
+
+def test_payment_order_353_fz():
+    """У2: погашаются старейшие взносы, внутри — сначала проценты, потом тело; текущий взнос остаётся целиком."""
+    rows = run(ictx(chain(b0="1-30", b1_30="31-60", b31_60="1-30")), iloan(day=10))
+    r = rows[3]   # погашены взносы MOB 1 и 2, взнос MOB 3 не оплачен
+    assert col(r, "DPD_bucket") == "1-30"
+    assert col(r, "overdue_interest") == pytest.approx(col(r, "interest_scheduled"), abs=0.01)
+    # тело взноса MOB 3 = снижение непросроченного тела за месяц
+    assert col(r, "overdue_principal") == pytest.approx(not_due(rows[2]) - not_due(r), abs=0.02)
+    assert col(r, "overdue_principal") > 0
+    assert_money_conserved(rows, 120000)
+
+
+def test_full_early_repay_only_without_arrears():
+    """У3: полное досрочное погашение — только у кредита без просроченного долга на начало месяца."""
+    noise = NoiseSettings(tech_delay_prob=0, tech_delay_days=(3, 7), jump_to_delinquency_prob=0,
+                          full_early_repay_prob=0.3, partial_repay_prob=0)
+    ctx = ictx(chain(b0="1-30", b1_30="31-60", b31_60="61-90", b61_90="0"), noise=noise)
+    early = 0
+    for seed in range(200):
+        rows = run(ctx, iloan(day=10, loan_id=seed), seed=seed)
+        for prev, r in zip(rows, rows[1:]):
+            if col(r, "migration_scenario") == "early_repay":
+                early += 1
+                assert debt(prev) == 0 and col(prev, "DPD_bucket") == "0"
+    assert early > 50
