@@ -32,8 +32,7 @@ from sqlalchemy.engine import Engine
 from credit_simulation.src.database.connection import get_engine, run_ddl_sqlite, run_sql_file
 from credit_simulation.src.generators.macro_calculator import (
     get_seasonal_params,
-    interpolate_monthly_macro,
-    load_macro_reference,
+    load_monthly_macro,
     load_season_reference,
     month_key,
 )
@@ -673,10 +672,9 @@ def build_context(project_root: Path, batch_id: str, settings: Optional[AppSetti
     settings = settings or load_settings(cfg_dir / "config.toml")
     coll = settings.collections
 
-    anchors = load_macro_reference(cfg_dir / "macro_reference.json")
     seasons = load_season_reference(cfg_dir / "season_reference.json")
     start_year = settings.simulation.start_year
-    monthly = interpolate_monthly_macro(anchors, start_year, horizon_end_year)
+    monthly = load_monthly_macro(cfg_dir / "macro_reference.json", start_year, horizon_end_year)
     drivers: Dict[Tuple[int, int], MonthDrivers] = {}
     for y in range(start_year, horizon_end_year + 1):
         for m in range(1, 13):

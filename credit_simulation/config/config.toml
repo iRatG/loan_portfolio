@@ -11,6 +11,7 @@ avg_amount = 500000
 min_term_months = 12
 max_term_months = 60
 avg_term_months = 36
+rate_margin = 0.08
 
 [sensitivity]
 alpha_rate = 0.08
@@ -55,6 +56,7 @@ avg_amount = "Средняя сумма кредита (ожидание)."
 min_term_months = "Минимальный срок кредита в месяцах."
 max_term_months = "Максимальный срок кредита в месяцах."
 avg_term_months = "Средний срок кредита (ожидание)."
+rate_margin = "Маржа над ставкой ЦБ месяца выдачи (доля): ставка кредита = ставка ЦБ + маржа + шум N(0; 2 п.п.)."
 
 [descriptions.sensitivity]
 alpha_rate = "Чувствительность объёма выдач к ключевой ставке ЦБ."

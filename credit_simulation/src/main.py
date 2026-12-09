@@ -22,8 +22,7 @@ from credit_simulation.src.generators.macro_calculator import (
     MacroParams,
     calculate_k_macro,
     get_seasonal_params,
-    interpolate_monthly_macro,
-    load_macro_reference,
+    load_monthly_macro,
     load_season_reference,
     month_key,
 )
@@ -69,12 +68,11 @@ def main() -> None:
     engine: Engine = get_engine(cfg["database"]["connection_string"])
     run_ddl_sqlite(engine, project_root)
 
-    # Load anchors and interpolate
-    anchors = load_macro_reference(macro_path)
+    # Load references
     seasons = load_season_reference(season_path)
 
     start_year = int(cfg["simulation"]["start_year"]) ; end_year = int(cfg["simulation"]["end_year"]) 
-    monthly_macro = interpolate_monthly_macro(anchors, start_year, end_year)
+    monthly_macro = load_monthly_macro(macro_path, start_year, end_year)
 
     loan_cfg = LoanParamsCfg(
         avg_amount=float(cfg["loan_parameters"]["avg_amount"]),
@@ -83,6 +81,7 @@ def main() -> None:
         avg_term_months=int(cfg["loan_parameters"]["avg_term_months"]),
         min_term_months=int(cfg["loan_parameters"]["min_term_months"]),
         max_term_months=int(cfg["loan_parameters"]["max_term_months"]),
+        rate_margin=float(cfg["loan_parameters"].get("rate_margin", 0.05)),
     )
 
     base_monthly_issuance = int(cfg["simulation"]["base_monthly_issuance"])
