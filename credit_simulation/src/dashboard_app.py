@@ -143,7 +143,10 @@ def forward_looking_text(p: ncl.RiskParameters) -> str:
     if fl.get("beta_prior_sd") is not None and "beta_raw" in fl:
         shrink = (f" (оценка {fl['beta_raw']:.3f} ± {fl.get('beta_se', 0.0):.3f}, сжата к "
                   f"{fl.get('beta_prior_mean', 0.0):g} с τ = {fl['beta_prior_sd']:g})")
-    return (f"PD с прогнозной поправкой: β = {fl['beta']:.3f}{shrink} на 1 п.п. ставки ЦБ, z̄ = {fl['z_mean']:.2f}; "
+    clip = ""
+    if fl.get("z_min") is not None and fl.get("z_max") is not None:
+        clip = f"; ставка сценария ограничена диапазоном окна оценки {fl['z_min']:.2f}–{fl['z_max']:.2f}"
+    return (f"PD с прогнозной поправкой: β = {fl['beta']:.3f}{shrink} на 1 п.п. ставки ЦБ, z̄ = {fl['z_mean']:.2f}{clip}; "
             f"сценарии: {sc}.")
 
 
