@@ -640,3 +640,66 @@ def test_dashboard_text_shows_raw_beta():
                                                   "beta_prior_mean": 0.0, "beta_prior_sd": 0.1}})
     text = forward_looking_text(p)
     assert "β = 0.070" in text and "0.374 ± 0.206" in text and "τ = 0.1" in text
+
+
+# ----------------------------------------------------------------------------
+# Без экстраполяции: фактор ограничен диапазоном окна оценки β (аудит С5)
+# ----------------------------------------------------------------------------
+
+def test_scenario_multipliers_clip_factor_to_estimation_range():
+    fl = {**fl_dict(0.2, z_mean=6.0), "z_min": 5.0, "z_max": 8.0}
+    m = ncl.scenario_multipliers(np.array([17.0, 7.0, 3.0]), fl)
+    # base: 17 → 8, 7 → 7, 3 → 5; negative (+5): 8, 8, 8; positive (−2): 8, 5, 5
+    assert m[0].tolist() == pytest.approx(np.exp(0.2 * np.array([2.0, 1.0, -1.0])).tolist())
+    assert m[1].tolist() == pytest.approx([np.exp(0.4)] * 3)
+    assert m[2].tolist() == pytest.approx(np.exp(0.2 * np.array([2.0, -1.0, -1.0])).tolist())
+
+
+def test_scenario_multipliers_without_range_extrapolate():
+    """Параметры без диапазона (база до change) — прежнее поведение, без ограничения."""
+    m = ncl.scenario_multipliers(np.array([17.0]), fl_dict(0.1, z_mean=10.0, weights=(1.0,), shifts=(0.0,)))
+    assert m[0, 0] == pytest.approx(np.exp(0.7))
+    fl = {**fl_dict(0.1, z_mean=10.0, weights=(1.0,), shifts=(0.0,)), "z_min": None, "z_max": None}
+    assert ncl.scenario_multipliers(np.array([17.0]), fl)[0, 0] == pytest.approx(np.exp(0.7))
+
+
+def test_forward_looking_settings_store_estimation_range():
+    df = make_df(seasoning_rows())
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd, min_segment_obs=100)
+    z = pd.Series({ncl.ym_index("2012-01") + i: 8.0 + 0.5 * i for i in range(36)})
+    s, e = ncl.ym_index("2012-01"), ncl.ym_index("2012-12")
+    fl = ncl.forward_looking_settings(df, fd, p, z, scen(), s, e)
+    zf = ncl.forward_average(z, 12).loc[s:e]
+    assert (fl["z_min"], fl["z_max"]) == (pytest.approx(zf.min()), pytest.approx(zf.max()))
+    off = ncl.forward_looking_settings(df, fd, p, z, scen().model_copy(update={"clip_to_estimation_range": False}), s, e)
+    assert off["z_min"] is None and off["z_max"] is None
+
+
+def test_scenario_settings_clip_by_default():
+    assert scen().clip_to_estimation_range is True
+    assert ncl.load_ncl_scenarios(ncl.SCENARIOS_PATH).clip_to_estimation_range is True
+
+
+def test_parameters_roundtrip_keeps_estimation_range(tmp_path):
+    from sqlalchemy import create_engine
+    df = discount_fixture()
+    macro = pd.Series({mi: 8.0 + 0.3 * (mi - df["mi"].min()) for mi in range(df["mi"].min(), df["mi"].max() + 30)})
+    res = ncl.run_ncl(df, "2012-01", "2012-12", scenarios=scen(), macro=macro)
+    fl = res["parameters"].forward_looking
+    assert fl["z_min"] < fl["z_max"]
+    engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ncl.save_results(engine, res)
+    loaded = ncl.load_results(engine)["parameters"].forward_looking
+    assert (loaded["z_min"], loaded["z_max"]) == (pytest.approx(fl["z_min"]), pytest.approx(fl["z_max"]))
+    # строки без диапазона (база до change) читаются без ограничения
+    rows = ncl.parameters_to_rows(res["parameters"])
+    old = ncl.parameters_from_rows(rows[rows["parameter"] != "fl_z_bounds"])
+    assert old.forward_looking["z_min"] is None and old.forward_looking["z_max"] is None
+
+
+def test_dashboard_text_shows_factor_range():
+    from credit_simulation.src.dashboard_app import forward_looking_text
+    p = ncl.RiskParameters(**{**ncl.asdict(ncl.estimate_parameters(make_df(seasoning_rows()), "2012-01", "2012-12")),
+                              "forward_looking": {**fl_dict(0.1), "z_min": 5.06, "z_max": 12.85}})
+    assert "5.06–12.85" in forward_looking_text(p)

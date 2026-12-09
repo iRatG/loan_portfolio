@@ -199,6 +199,8 @@ class ScenarioSettings(BaseModel):
     # Сжатие β к априорному значению (#36): β = β₀ + (β̂ − β₀)·τ² / (τ² + se²); None — без сжатия
     beta_prior_mean: float = 0.0
     beta_prior_sd: Optional[float] = Field(0.1, gt=0.0)
+    # Без экстраполяции (аудит С5): z_T + Δ_s ограничивается диапазоном среднего фактора вперёд на окне оценки β
+    clip_to_estimation_range: bool = True
     scenarios: List[MacroScenario]
 
     @field_validator("scenarios")
