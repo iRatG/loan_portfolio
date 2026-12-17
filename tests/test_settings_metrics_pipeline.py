@@ -305,3 +305,42 @@ def test_validation_money_and_reserve_identity_on_simulated_db(sim_db):
     res = validation.check_ncl(ncl.load_facts(engine))
     ident = next(r for r in res if r.name.startswith("Σ provision charge"))
     assert ident.passed, ident.value
+
+
+def test_recovery_macro_elasticity_validated():
+    from pydantic import ValidationError
+    ok = RecoverySettings(write_off_after_months=2, monthly_recovery_curve=[0.1, 0.1])
+    assert ok.macro_elasticity == 0.0
+    with pytest.raises(ValidationError):
+        RecoverySettings(write_off_after_months=2, monthly_recovery_curve=[0.1, 0.1], macro_elasticity=-1.0)
+
+
+def test_recovery_reference_has_macro_elasticity():
+    from credit_simulation.src.utils.settings import load_recovery
+    rec = load_recovery(ROOT / "credit_simulation" / "config" / "recovery_reference.json")
+    assert rec.macro_elasticity > 0
+
+
+def _recovery_facts(rates_by_year):
+    """Кредит на каждый (год, доля): дефолт в марте с EAD 1000, взыскание долей, списание остатка."""
+    rows = []
+    for loan_id, (year, rr) in enumerate(rates_by_year, start=1):
+        rows.append(dict(loan_id=loan_id, period_month=pd.Timestamp(f"{year}-02-28"), MOB=1, DPD_bucket="61-90",
+                         status="active", balance_principal=1000.0, overdue_interest=0.0, recovery_amount=0.0))
+        rows.append(dict(loan_id=loan_id, period_month=pd.Timestamp(f"{year}-03-31"), MOB=2, DPD_bucket="90+",
+                         status="default", balance_principal=1000.0, overdue_interest=0.0, recovery_amount=0.0))
+        rows.append(dict(loan_id=loan_id, period_month=pd.Timestamp(f"{year}-04-30"), MOB=3, DPD_bucket="90+",
+                         status="written_off", balance_principal=0.0, overdue_interest=0.0,
+                         recovery_amount=1000.0 * rr))
+    return pd.DataFrame(rows)
+
+
+def test_recovery_rate_by_default_year():
+    from credit_simulation.src import validation
+    facts = _recovery_facts([(2012, 0.4), (2013, 0.5), (2014, 0.3), (2015, 0.2)])
+    rr = validation.recovery_rate_by_default_year(facts)
+    assert rr.to_dict() == pytest.approx({2012: 0.4, 2013: 0.5, 2014: 0.3, 2015: 0.2})
+    check = next(r for r in validation.check_drivers_recovery(facts) if "кризис" in r.name)
+    assert check.passed
+    worse = _recovery_facts([(2012, 0.3), (2015, 0.4)])
+    assert not next(r for r in validation.check_drivers_recovery(worse) if "кризис" in r.name).passed

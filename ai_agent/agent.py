@@ -84,7 +84,9 @@ class CreditSimulationAgent:
     - ncl_annual: year, provision_charge, write_offs, recoveries, avg_gross, new_defaults, new_default_ead,
       reserve_end, coverage_end, stage3_share_end, stage3_coverage_end, cor (Cost of Risk года), ncl_rate
     - ncl_parameters: parameter ('pd12' | 'pd_lifetime' | 'ttd12' | 'ttd_lifetime' | 'recovery' | 'lgd' |
-      'discounted' | 'window_start' | 'window_end' | 'pd12_seg' | 'pd_lifetime_seg' | 'min_segment_obs'),
+      'discounted' | 'window_start' | 'window_end' | 'pd12_seg' | 'pd_lifetime_seg' | 'min_segment_obs' |
+      'lgd_year' (LGD по году дефолта, key = год) | 'ead_factor12' | 'ead_factor_lifetime' (EAD при дефолте / EAD
+      строки, key = бакет) | 'ead_factor12_seg' | 'ead_factor_lifetime_seg'),
       key (бакет '0'/'1-30'/'31-60'/'61-90', сегмент 'бакет|группа MOB' вида '0|13-24' для *_seg, месяц j после
       дефолта, 'all' или месяц окна), value, observations. Если NCL считался с прогнозной поправкой, есть ещё строки
       'fl_beta' (чувствительность PD к ставке ЦБ после сжатия, key = 'rate_cbr'), 'fl_beta_raw' (оценка до сжатия),
@@ -100,7 +102,7 @@ class CreditSimulationAgent:
     - Cure rate: доля кредитов с бакетом прошлого месяца '1-30'/'31-60'/'61-90', оказавшихся в '0'.
     - Default rate: первые дефолты месяца / кредиты со статусом 'active' в прошлом месяце.
     - Vintage PD 12m: доля кредитов когорты (loan_issue.cohort_month) с первым дефолтом при MOB 0–11.
-    - Recovery rate: SUM(recovery_amount) по кредиту / его EAD. LGD = 1 − recovery rate (в данных около 0.6).
+    - Recovery rate: SUM(recovery_amount) по кредиту / его EAD. LGD = 1 − recovery rate (около 0.6 до кризиса, выше у дефолтов 2014–2015: взыскание падает при макрострессе).
     - Provision charge = резерв(t) − резерв(t−1) + списания(t). Cost of Risk = Σ charge / средний портфель.
       NCL rate = списания / средний портфель. Готовые значения — в таблицах ncl_* (не пересчитывай их по факту).
 

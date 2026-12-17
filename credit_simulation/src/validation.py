@@ -232,19 +232,41 @@ def check_drivers(facts: pd.DataFrame) -> List[CheckResult]:
         {"jan_feb": round(winter, 5), "jun_aug": round(summer, 5)}, "winter > summer", bool(winter > summer),
     ))
 
-    first_def = p[(p["status"] == "default") & (p["prev_status"] != "default")]
-    ead = (first_def["balance_principal"] + first_def["overdue_interest"]).rename("ead")
-    ead.index = first_def["loan_id"]
-    closed = facts.groupby("loan_id").tail(1)
-    closed = closed[closed["loan_id"].isin(ead.index) & closed["status"].isin(["written_off", "repaid"])]
-    rec = facts[facts["loan_id"].isin(closed["loan_id"])].groupby("loan_id")["recovery_amount"].sum()
-    rr = (rec / ead.reindex(rec.index)).replace([np.inf, -np.inf], np.nan).dropna()
-    mean_rr = float(rr.mean()) if len(rr) else float("nan")
-    out.append(CheckResult(
-        "Средний recovery rate по закрытым дефолтам", "drivers", round(mean_rr, 4), "[0.3, 0.5]",
-        bool(0.3 <= mean_rr <= 0.5), {"defaults_closed": int(len(rr))},
-    ))
+    out += check_drivers_recovery(facts)
     return out
+
+
+def closed_recovery_rates(facts: pd.DataFrame) -> pd.DataFrame:
+    """По кредитам с завершённым взысканием: год первого дефолта и доля EAD, взысканная после него."""
+    f = facts.sort_values(["loan_id", "period_month"])
+    first = f[f["status"] == "default"].groupby("loan_id", sort=False).first()
+    ead = first["balance_principal"] + first["overdue_interest"]
+    last = f.groupby("loan_id", sort=False)["status"].last()
+    closed = ead.index[(ead > 0).to_numpy() & last.reindex(ead.index).isin(["written_off", "repaid"]).to_numpy()]
+    after = f["loan_id"].isin(closed) & (f["period_month"] > f["loan_id"].map(first["period_month"]))
+    rec = f[after].groupby("loan_id")["recovery_amount"].sum().reindex(closed, fill_value=0.0)
+    return pd.DataFrame({"year": first.loc[closed, "period_month"].dt.year, "rr": rec / ead.reindex(closed)})
+
+
+def recovery_rate_by_default_year(facts: pd.DataFrame) -> pd.Series:
+    """Средняя доля EAD, взысканная после первого дефолта, по году дефолта (взыскание завершено)."""
+    return closed_recovery_rates(facts).groupby("year")["rr"].mean().rename("recovery_rate")
+
+
+def check_drivers_recovery(facts: pd.DataFrame) -> List[CheckResult]:
+    """Средний recovery rate и его реакция на кризис (аудит У5: взыскание зависит от макро)."""
+    rr = closed_recovery_rates(facts)
+    mean_rr = float(rr["rr"].mean()) if len(rr) else float("nan")
+    by_year = rr.groupby("year")["rr"].mean()
+    calm = float(rr.loc[rr["year"].between(2010, 2013), "rr"].mean())
+    crisis = float(rr.loc[rr["year"].between(2014, 2015), "rr"].mean())
+    return [
+        CheckResult("Средний recovery rate по закрытым дефолтам", "drivers", round(mean_rr, 4), "[0.3, 0.5]",
+                    bool(0.3 <= mean_rr <= 0.5), {"defaults_closed": int(len(rr))}),
+        CheckResult("Recovery rate дефолтов кризиса (2014–2015) ниже, чем 2010–2013", "drivers",
+                    {"2010_2013": round(calm, 4), "2014_2015": round(crisis, 4)}, "crisis < calm",
+                    bool(crisis < calm), {str(int(y)): round(float(v), 4) for y, v in by_year.items()}),
+    ]
 
 
 # ----------------------------------------------------------------------------

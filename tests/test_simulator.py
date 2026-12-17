@@ -272,3 +272,48 @@ def test_loan_rng_independent_of_order():
     ctx = m2.build_context(m2.get_project_root(), "t")
     ln = loan(loan_id=7)
     assert m2.simulate_loan(ln, ctx, m2.loan_rng(42, 7)) == m2.simulate_loan(ln, ctx, m2.loan_rng(42, 7))
+
+
+# ----------------------------------------------------------------------------
+# Взыскание зависит от макро (аудит У5)
+# ----------------------------------------------------------------------------
+
+def stressed_drivers(rate=8.0, macro_index=1.0):
+    return {(y, m): m2.MonthDrivers(rate, 94.0, macro_index, 1.0) for y in range(2009, 2030) for m in range(1, 13)}
+
+
+def test_macro_stress_index():
+    ctx = make_ctx(gamma_macro=0.05)
+    assert ctx.macro_stress(m2.MonthDrivers(8.0, 94.0, 1.0, 1.0)) == pytest.approx(1.0)
+    # ставка 15% → +10%; индекс 0.9 → +5% при γ = 0.05
+    assert ctx.macro_stress(m2.MonthDrivers(15.0, 94.0, 0.9, 1.0)) == pytest.approx(1.1 * 1.05)
+    # множитель ухудшения = стресс × сезонность × кризис
+    drv = m2.MonthDrivers(15.0, 94.0, 0.9, 1.3)
+    assert ctx.worsen_multiplier(2012, drv) == pytest.approx(1.1 * 1.05 * 1.3)
+
+
+def test_recovery_multiplier_from_macro_stress():
+    rec = RecoverySettings(write_off_after_months=3, monthly_recovery_curve=[0.1, 0.05, 0.05],
+                           noise_range=(1.0, 1.0), macro_elasticity=2.0)
+    ctx = make_ctx(gamma_macro=0.05, recovery=rec)
+    assert ctx.recovery_multiplier(m2.MonthDrivers(8.0, 94.0, 1.0, 1.0)) == pytest.approx(1.0)
+    assert ctx.recovery_multiplier(m2.MonthDrivers(15.0, 94.0, 1.0, 1.0)) == pytest.approx(1.1 ** -2)
+    # эластичность 0 — взыскание от макро не зависит (прежнее поведение)
+    assert make_ctx(gamma_macro=0.05).recovery_multiplier(m2.MonthDrivers(15.0, 94.0, 0.9, 1.0)) == 1.0
+
+
+@pytest.mark.parametrize("payment_model", ["policy", "installments"])
+def test_recovery_lower_under_macro_stress(payment_model):
+    matrix = {b: {"90+": 1.0} for b in m2.BUCKETS}
+    rec = RecoverySettings(write_off_after_months=3, monthly_recovery_curve=[0.1, 0.05, 0.05],
+                           noise_range=(1.0, 1.0), macro_elasticity=2.0)
+    calm = run(make_ctx(matrix, {"90+": PAY_NONE}, recovery=rec, payment_model=payment_model))
+    crisis = run(make_ctx(matrix, {"90+": PAY_NONE}, recovery=rec, payment_model=payment_model,
+                          drivers=stressed_drivers(rate=15.0)))
+    first_default = next(i for i, r in enumerate(calm) if col(r, "status") == "default")
+    i = first_default + 1
+    ead_calm = col(calm[first_default], "balance_principal") + col(calm[first_default], "overdue_interest")
+    ead_crisis = col(crisis[first_default], "balance_principal") + col(crisis[first_default], "overdue_interest")
+    assert col(calm[i], "recovery_amount") == pytest.approx(ead_calm * 0.10, abs=0.01)
+    assert col(crisis[i], "recovery_amount") == pytest.approx(ead_crisis * 0.10 / 1.21, abs=0.01)
+    assert_money_conserved(crisis, 120000)

@@ -208,12 +208,20 @@ class SimContext:
         keys = sorted(self.drivers)
         return self.drivers[keys[0]] if (y, m) < keys[0] else self.drivers[keys[-1]]
 
-    def worsen_multiplier(self, year: int, drv: MonthDrivers) -> float:
-        k_macro = (1.0 + max(0.0, drv.rate_cbr - 10.0) / 50.0) * (
+    def macro_stress(self, drv: MonthDrivers) -> float:
+        """k_macro ≥ 1: ставка ЦБ выше 10% и макроиндекс ниже 1 (ухудшения и взыскание)."""
+        return (1.0 + max(0.0, drv.rate_cbr - 10.0) / 50.0) * (
             1.0 + 10.0 * self.gamma_macro * max(0.0, 1.0 - drv.macro_index)
         )
+
+    def worsen_multiplier(self, year: int, drv: MonthDrivers) -> float:
         k_crisis = self.crisis_multiplier if year in (2014, 2015) else 1.0
-        return k_macro * drv.k_delinquency * k_crisis
+        return self.macro_stress(drv) * drv.k_delinquency * k_crisis
+
+    def recovery_multiplier(self, drv: MonthDrivers) -> float:
+        """Множитель взыскания месяца: k_macro^(−η), η = macro_elasticity (аудит У5)."""
+        eta = self.recovery.macro_elasticity
+        return 1.0 if eta == 0 else self.macro_stress(drv) ** (-eta)
 
     def migration_probs(self, year: int, from_bucket: str, drv: MonthDrivers) -> Dict[str, float]:
         """Веса intent-бакетов: ухудшения × k_worsen, не дальше max_worsen_steps ступеней."""
@@ -246,11 +254,14 @@ class LoanInput:
 # ----------------------------------------------------------------------------
 
 def _recovery_month(balance: Decimal, ovd_i: Decimal, ead: Decimal, months_since_default: int,
-                    rec: RecoverySettings, rng: Random) -> tuple:
+                    rec: RecoverySettings, rng: Random, macro_mult: float = 1.0) -> tuple:
     """Месяц взыскания после дефолта: (остаток, просроч. проценты, взыскано, тело, проценты,
-    списано тело, списано проценты, статус, сценарий)."""
+    списано тело, списано проценты, статус, сценарий).
+
+    ``macro_mult`` — множитель взыскания месяца от макро (SimContext.recovery_multiplier).
+    """
     share = D(rec.monthly_recovery_curve[months_since_default - 1])
-    mult = D(round(rng.uniform(*rec.noise_range), 6))
+    mult = D(round(rng.uniform(*rec.noise_range) * macro_mult, 6))
     recovery_amount = min(balance + ovd_i, q(ead * share * mult))
     paid_i = min(recovery_amount, ovd_i)
     ovd_i -= paid_i
@@ -320,7 +331,8 @@ def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> Lis
         if status == "default":
             months_since_default += 1
             (balance, ovd_i, recovery_amount, paid_p, paid_i, wo_p, wo_i, status,
-             scenario) = _recovery_month(balance, ovd_i, ead, months_since_default, rec, rng)
+             scenario) = _recovery_month(balance, ovd_i, ead, months_since_default, rec, rng,
+                                         ctx.recovery_multiplier(drv))
             dpd += days_in_month
             rows.append(_row(loan, ctx, period, mob, "90+", dpd, balance, balance, ZERO, ovd_i, ZERO,
                              recovery_amount, paid_p, paid_i, recovery_amount, wo_p, wo_i, status,
@@ -476,7 +488,8 @@ def _simulate_policy(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tupl
         if status == "default":
             months_since_default += 1
             (balance, ovd_i, recovery_amount, paid_p, paid_i, wo_p, wo_i, status,
-             scenario) = _recovery_month(balance, ovd_i, ead, months_since_default, rec, rng)
+             scenario) = _recovery_month(balance, ovd_i, ead, months_since_default, rec, rng,
+                                         ctx.recovery_multiplier(drv))
             ovd_p = balance  # после дефолта весь долг к оплате
             dpd += days_in_month
             rows.append(_row(loan, ctx, period, mob, "90+", dpd, balance, ovd_p, ZERO, ovd_i, ZERO,

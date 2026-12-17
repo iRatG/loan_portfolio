@@ -26,6 +26,7 @@ from credit_simulation.src.utils.settings import ScenarioSettings, load_ncl_scen
 PERFORMING_BUCKETS = ["0", "1-30", "31-60", "61-90"]
 MOB_BANDS = ("0-6", "7-12", "13-24", "25+")
 MIN_SEGMENT_OBS = 500  # меньше наблюдений в сегменте бакет × MOB — берётся PD бакета
+MIN_EAD_SEGMENT_OBS = 100  # меньше дефолтных строк в сегменте — коэффициент EAD бакета (аудит У5)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS_PATH = PROJECT_ROOT / "credit_simulation" / "config" / "ncl_scenarios.json"
 NCL_TABLES = ("ncl_monthly", "ncl_annual", "ncl_parameters")
@@ -66,6 +67,17 @@ class RiskParameters:
     pd_lifetime_segments: Dict[str, float] = field(default_factory=dict)
     segment_observations: Dict[str, int] = field(default_factory=dict)
     min_segment_obs: int = MIN_SEGMENT_OBS
+    # Коэффициент EAD (аудит У5): Σ EAD при дефолте / Σ EAD строки по строкам, дефолтнувшим в горизонте;
+    # ключ — бакет или сегмент «бакет|группа MOB»; пусто — EAD на дату отчёта (коэффициент 1)
+    ead_factor12: Dict[str, float] = field(default_factory=dict)
+    ead_factor_lifetime: Dict[str, float] = field(default_factory=dict)
+    ead_factor12_segments: Dict[str, float] = field(default_factory=dict)
+    ead_factor_lifetime_segments: Dict[str, float] = field(default_factory=dict)
+    ead_factor_obs12: Dict[str, int] = field(default_factory=dict)
+    ead_factor_obs_lifetime: Dict[str, int] = field(default_factory=dict)
+    # LGD по годам первого дефолта (дефолты окна с завершённым взысканием); в ECL не входит — диагностика
+    lgd_by_year: Dict[str, float] = field(default_factory=dict)
+    lgd_by_year_obs: Dict[str, int] = field(default_factory=dict)
 
     @property
     def recovery_tail(self) -> np.ndarray:
@@ -176,6 +188,66 @@ def row_pd(df: pd.DataFrame, params: RiskParameters) -> Tuple[pd.Series, pd.Seri
     return pd12.fillna(0.0), pdl.fillna(0.0)
 
 
+def closed_recovery_rates(df: pd.DataFrame, fd: pd.DataFrame, loans: pd.Index) -> pd.Series:
+    """Доля EAD, взысканная после первого дефолта, по кредитам ``loans`` с завершённым взысканием."""
+    last_status = df.groupby("loan_id", sort=False)["status"].last()
+    f = fd.reindex(loans)
+    f = f[(f["ead"] > 0) & last_status.reindex(f.index).isin(["written_off", "repaid"]).to_numpy()]
+    rows = df[df["loan_id"].isin(f.index)]
+    after = rows["MOB"] > rows["loan_id"].map(f["default_mob"])
+    rec = rows[after].groupby("loan_id")["recovery_amount"].sum().reindex(f.index, fill_value=0.0)
+    return rec / f["ead"]
+
+
+def estimate_lgd_by_year(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int,
+                         end_mi: int) -> Tuple[Dict[str, float], Dict[str, int]]:
+    """LGD = 1 − средняя доля взыскания по году первого дефолта (дефолты окна, взыскание завершено)."""
+    in_window = fd.index[fd["default_mi"].between(start_mi, end_mi)]
+    rr = closed_recovery_rates(df, fd, in_window)
+    if rr.empty:
+        return {}, {}
+    g = rr.groupby((fd.loc[rr.index, "default_mi"] // 12).astype(int)).agg(["mean", "size"])
+    return ({str(y): float(1.0 - v) for y, v in g["mean"].items()},
+            {str(y): int(v) for y, v in g["size"].items()})
+
+
+def estimate_ead_factor(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int,
+                        min_obs: int = MIN_EAD_SEGMENT_OBS) -> Dict[str, Dict]:
+    """Коэффициент EAD = Σ EAD при первом дефолте / Σ EAD строки по активным строкам окна, дефолтнувшим
+    в горизонте (12 мес. или lifetime). По бакетам (без дефолтов — 1) и сегментам бакет × MOB с числом
+    дефолтных строк ≥ ``min_obs``. Учитывает амортизацию тела и рост просроченных процентов до дефолта."""
+    act = df[(df["status"] == "active") & df["mi"].between(start_mi, end_mi)
+             & df["DPD_bucket"].isin(PERFORMING_BUCKETS)]
+    dmi = act["loan_id"].map(fd["default_mi"])
+    base = pd.DataFrame({"b": act["DPD_bucket"], "k": segment_key(act),
+                         "now": act["balance_principal"] + act["overdue_interest"],
+                         "d": act["loan_id"].map(fd["ead"])})
+    out: Dict[str, Dict] = {}
+    for name, mask in (("12", (dmi > act["mi"]) & (dmi <= act["mi"] + 12)), ("lifetime", dmi > act["mi"])):
+        t = base[mask.to_numpy()]
+        gb = t.groupby("b").agg(d=("d", "sum"), now=("now", "sum"), n=("d", "size")).reindex(PERFORMING_BUCKETS)
+        gs = t.groupby("k").agg(d=("d", "sum"), now=("now", "sum"), n=("d", "size"))
+        gs = gs[(gs["n"] >= min_obs) & (gs["now"] > 0)]
+        out[name] = {b: float(gb.at[b, "d"] / gb.at[b, "now"]) if pd.notna(gb.at[b, "now"]) and gb.at[b, "now"] > 0
+                     else 1.0 for b in PERFORMING_BUCKETS}
+        out[name + "_obs"] = {b: int(gb.at[b, "n"]) if pd.notna(gb.at[b, "n"]) else 0 for b in PERFORMING_BUCKETS}
+        out[name + "_seg"] = {str(k): float(v) for k, v in (gs["d"] / gs["now"]).items()}
+        out[name + "_seg_obs"] = {str(k): int(v) for k, v in gs["n"].items()}
+    return out
+
+
+def row_ead_factor(df: pd.DataFrame, params: RiskParameters) -> Tuple[pd.Series, pd.Series]:
+    """Коэффициенты EAD строки для горизонта 12 мес. и lifetime: сегмент, иначе бакет, иначе 1."""
+    out = []
+    for by_bucket, by_seg in ((params.ead_factor12, params.ead_factor12_segments),
+                              (params.ead_factor_lifetime, params.ead_factor_lifetime_segments)):
+        f = df["DPD_bucket"].map(by_bucket) if by_bucket else pd.Series(np.nan, index=df.index)
+        if by_seg:
+            f = segment_key(df).map(by_seg).combine_first(f)
+        out.append(f.fillna(1.0).astype(float))
+    return out[0], out[1]
+
+
 def estimate_recovery(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int) -> tuple:
     """Кривая R(j) по дефолтам окна с завершённым взысканием."""
     last_status = df.groupby("loan_id", sort=False)["status"].last()
@@ -200,9 +272,16 @@ def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.
     pd12, pdl, n, t12, tl = estimate_pd(df, fd, s, e)
     seg12, segl, segn = estimate_segment_pd(df, fd, s, e, min_segment_obs)
     curve, lgd, ndef = estimate_recovery(df, fd, s, e)
+    ef = estimate_ead_factor(df, fd, s, e)
+    lgd_y, lgd_n = estimate_lgd_by_year(df, fd, s, e)
     return RiskParameters(start, end, pd12, pdl, n, curve, lgd, ndef, t12, tl,
                           pd12_segments=seg12, pd_lifetime_segments=segl, segment_observations=segn,
-                          min_segment_obs=min_segment_obs)
+                          min_segment_obs=min_segment_obs,
+                          ead_factor12=ef["12"], ead_factor_lifetime=ef["lifetime"],
+                          ead_factor12_segments=ef["12_seg"], ead_factor_lifetime_segments=ef["lifetime_seg"],
+                          ead_factor_obs12={**ef["12_obs"], **ef["12_seg_obs"]},
+                          ead_factor_obs_lifetime={**ef["lifetime_obs"], **ef["lifetime_seg_obs"]},
+                          lgd_by_year=lgd_y, lgd_by_year_obs=lgd_n)
 
 
 # ----------------------------------------------------------------------------
@@ -387,9 +466,11 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
         pd12, pdl = pd.Series(a, index=df.index), pd.Series(b, index=df.index)
     k = (df["MOB"] - df["loan_id"].map(fd["default_mob"])).fillna(0).clip(lower=0).astype(int).to_numpy()
     ead_def = df["loan_id"].map(fd["ead"]).fillna(ead)
+    f12, flife = row_ead_factor(df, params)
+    ead_at_default = np.where(stage == 1, ead * f12, ead * flife)  # EAD на дату дефолта (аудит У5)
 
     if monthly_rate is None:
-        ecl = np.where(stage == 1, pd12 * params.lgd * ead, pdl * params.lgd * ead)
+        ecl = np.where(stage == 1, pd12, pdl) * params.lgd * ead_at_default
         tail = params.recovery_tail
         ecl_s3 = np.maximum(0.0, ead - ead_def * tail[np.minimum(k, len(tail) - 1)])
     else:
@@ -401,7 +482,7 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
         tau = np.where(stage == 1, df["DPD_bucket"].map(params.ttd12).fillna(0.0),
                        df["DPD_bucket"].map(params.ttd_lifetime).fillna(0.0))
         pd_row = np.where(stage == 1, pd12, pdl)
-        ecl = pd_row * lgd_disc * ead * (1.0 + rate) ** (-tau)
+        ecl = pd_row * lgd_disc * ead_at_default * (1.0 + rate) ** (-tau)
         ecl_s3 = np.zeros(len(df))
         m3 = stage == 3
         tail3 = discounted_tail(params.recovery_curve, k[m3], rate.to_numpy(dtype=float)[m3])
@@ -529,13 +610,16 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
         z_t = float(macro.get(t, fl["z_mean"]))
         pd12_fl = pd12 * weighted_multiplier(z_t, fl)  # PD12 ≪ 1, ограничение min(1, ·) не срабатывает
     ead_t = snap["balance_principal"] + snap["overdue_interest"]
+    f12 = row_ead_factor(snap, oos)[0]
+    rr = closed_recovery_rates(df, fd_full, fd_full.index[fd_full["default_mi"].between(t + 1, t + 12)])
     frame = pd.DataFrame({
         "bucket": snap["DPD_bucket"],
         "loans": 1,
         "predicted_defaults": pd12,
         "predicted_defaults_fl": pd12_fl,
         "actual_defaults": defaulted.astype(int),
-        "predicted_default_ead": pd12 * ead_t,
+        "predicted_default_ead": pd12 * f12 * ead_t,
+        "f12_ead": f12 * ead_t,
         "actual_default_ead": snap["loan_id"].map(fd_full["ead"]).where(defaulted, 0.0),
         "ead_t": ead_t,
     })
@@ -556,14 +640,18 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     g["fl_beta_raw"] = fl.get("beta_raw", np.nan)
     g["fl_beta_se"] = fl.get("beta_se", np.nan)
     g["fl_multiplier"] = weighted_multiplier(z_t, fl) if fl else np.nan
+    g["ead_factor12"] = g["f12_ead"] / g["ead_t"].where(g["ead_t"] > 0)
     g["lgd_out_of_sample"] = oos.lgd
     g["lgd_in_sample"] = full.lgd
+    g["lgd_actual"] = float(1.0 - rr.mean()) if len(rr) else np.nan
+    g["lgd_actual_defaults"] = int(len(rr))
     g = g.reset_index()
     g.insert(0, "asof", asof)
     g["pd_window"] = f"{oos.window_start}..{oos.window_end}"
     return g[["asof", "bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults",
               "actual_defaults", "actual_default_rate", "actual_to_predicted", "predicted_default_ead",
-              "actual_default_ead", "actual_to_predicted_ead", "lgd_out_of_sample", "lgd_in_sample", "pd_window",
+              "actual_default_ead", "actual_to_predicted_ead", "ead_factor12", "lgd_out_of_sample", "lgd_in_sample",
+              "lgd_actual", "lgd_actual_defaults", "pd_window",
               "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_beta_raw", "fl_beta_se", "fl_z_range",
               "fl_z_min", "fl_z_max", "fl_multiplier"]]
 
@@ -581,6 +669,12 @@ def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
         rows.append(("ttd12", b, p.ttd12.get(b, 0.0), p.pd_observations[b]))
         rows.append(("ttd_lifetime", b, p.ttd_lifetime.get(b, 0.0), p.pd_observations[b]))
     rows += [("recovery", str(j), r, p.defaults_for_lgd) for j, r in enumerate(p.recovery_curve, start=1)]
+    rows += [("lgd_year", y, v, p.lgd_by_year_obs.get(y)) for y, v in sorted(p.lgd_by_year.items())]
+    for name, by_b, by_s, obs in (("ead_factor12", p.ead_factor12, p.ead_factor12_segments, p.ead_factor_obs12),
+                                  ("ead_factor_lifetime", p.ead_factor_lifetime, p.ead_factor_lifetime_segments,
+                                   p.ead_factor_obs_lifetime)):
+        rows += [(name, k, v, obs.get(k)) for k, v in by_b.items()]
+        rows += [(name + "_seg", k, v, obs.get(k)) for k, v in sorted(by_s.items())]
     rows.append(("min_segment_obs", "all", float(p.min_segment_obs), None))
     for k in sorted(p.pd12_segments):
         rows.append(("pd12_seg", k, p.pd12_segments[k], p.segment_observations.get(k)))
@@ -633,6 +727,13 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
               "scenarios": [{"name": str(n), "weight": float(weights.at[n, "value"]),
                              "rate_cbr_shift": float(shifts.at[n, "value"])} for n in weights.index]}
     seg12, segl, mso = by_key("pd12_seg"), by_key("pd_lifetime_seg"), by_key("min_segment_obs")
+
+    def values(name: str) -> Dict[str, float]:
+        return {str(k): float(v) for k, v in by_key(name)["value"].items()}
+
+    def counts(*names: str) -> Dict[str, int]:
+        return {str(k): int(v) for n in names for k, v in by_key(n)["observations"].dropna().items()}
+    # нет строк (база до аудита У5) — коэффициент EAD 1, LGD по годам не оценён
     return RiskParameters(
         window_start=str(by_key("window_start").index[0]),
         window_end=str(by_key("window_end").index[0]),
@@ -650,6 +751,12 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
         pd_lifetime_segments={str(k): float(v) for k, v in segl["value"].items()},
         segment_observations={str(k): int(v) for k, v in seg12["observations"].items()},
         min_segment_obs=int(mso["value"].iloc[0]) if not mso.empty else MIN_SEGMENT_OBS,
+        ead_factor12=values("ead_factor12"), ead_factor_lifetime=values("ead_factor_lifetime"),
+        ead_factor12_segments=values("ead_factor12_seg"),
+        ead_factor_lifetime_segments=values("ead_factor_lifetime_seg"),
+        ead_factor_obs12=counts("ead_factor12", "ead_factor12_seg"),
+        ead_factor_obs_lifetime=counts("ead_factor_lifetime", "ead_factor_lifetime_seg"),
+        lgd_by_year=values("lgd_year"), lgd_by_year_obs=counts("lgd_year"),
     )
 
 
@@ -721,6 +828,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     print(f"LGD = {p.lgd:.1%} (по {p.defaults_for_lgd} дефолтам); "
           f"дисконтирование: {'да' if p.discounted else 'нет'}")
     print("PD12:", {b: round(v, 4) for b, v in p.pd12.items()})
+    print("Коэффициент EAD (12 мес. / lifetime):",
+          {b: (round(p.ead_factor12.get(b, 1.0), 3), round(p.ead_factor_lifetime.get(b, 1.0), 3))
+           for b in PERFORMING_BUCKETS})
+    if p.lgd_by_year:
+        print("LGD по году дефолта:", {y: f"{v:.1%} ({p.lgd_by_year_obs.get(y)})" for y, v in p.lgd_by_year.items()})
     if p.forward_looking:
         fl = p.forward_looking
         z_end = float(load_macro_series(fl["driver"]).get(ym_index(args.end), fl["z_mean"]))
@@ -750,7 +862,8 @@ def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace,
         print(f"Макропоправка: beta = {bt['fl_beta'].iloc[0]:.4f} (оценка {bt['fl_beta_raw'].iloc[0]:.4f} "
               f"± {bt['fl_beta_se'].iloc[0]:.4f}; размах фактора {bt['fl_z_range'].iloc[0]:.2f} п.п.{clip_note({'z_min': bt['fl_z_min'].iloc[0], 'z_max': bt['fl_z_max'].iloc[0]})}), множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
     print(f"Backtest на {args.backtest}: PD по окну {bt['pd_window'].iloc[0]}, "
-          f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%})")
+          f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%}; "
+          f"факт по дефолтам горизонта {bt['lgd_actual'].iloc[0]:.1%} из {int(bt['lgd_actual_defaults'].iloc[0])})")
     print(bt[cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
     print("Сохранено в", out / "ncl_backtest.csv")
 
