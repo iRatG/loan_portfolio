@@ -318,3 +318,143 @@ def test_parameters_roundtrip_with_discount_flag(tmp_path):
     loaded = ncl.load_results(engine)["parameters"]
     assert loaded.discounted is True
     assert loaded == res["parameters"]
+
+
+# ----------------------------------------------------------------------------
+# Прогнозный ECL с макросценариями (change ncl-forward-looking)
+# ----------------------------------------------------------------------------
+
+from credit_simulation.src.utils.settings import MacroScenario, ScenarioSettings  # noqa: E402
+
+
+def scen(weights=(0.6, 0.3, 0.1), shifts=(0.0, 5.0, -2.0), bounds=(0.25, 4.0)):
+    names = ["base", "negative", "positive"][:len(weights)]
+    return ScenarioSettings(multiplier_bounds=bounds, scenarios=[
+        MacroScenario(name=n, weight=w, rate_cbr_shift=s) for n, w, s in zip(names, weights, shifts)])
+
+
+def fl_dict(beta, z_mean=10.0, **kw):
+    sc = scen(**kw)
+    return {"driver": "rate_cbr", "horizon_months": 12, "beta": beta, "z_mean": z_mean, "months": 12,
+            "multiplier_bounds": list(sc.multiplier_bounds), "scenarios": [s.dict() for s in sc.scenarios]}
+
+
+def test_forward_average():
+    z = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0], index=range(100, 105))
+    fa = ncl.forward_average(z, 2)
+    assert fa.loc[100] == pytest.approx(2.5) and fa.loc[102] == pytest.approx(4.5)
+    assert np.isnan(fa.loc[103])
+
+
+def test_scenario_weights_validated():
+    with pytest.raises(Exception):
+        scen(weights=(0.6, 0.3, 0.3))
+    with pytest.raises(Exception):
+        ScenarioSettings(scenarios=[MacroScenario(name="a", weight=0.5), MacroScenario(name="a", weight=0.5)])
+
+
+def test_macro_sensitivity_recovers_beta():
+    """Дефолты месяца t растут как exp(0.1·(z̄_{t+1..t+12} − 12)) — оценка β ≈ 0.1."""
+    z = pd.Series({ncl.ym_index("2011-01") + i: 8.0 + 0.5 * i for i in range(48)})
+    zf = ncl.forward_average(z, 12)
+    rows, loan = [], 0
+    for ym in months(2012, 1, 12):
+        t = ncl.ym_index(ym)
+        n_def = int(round(1000 * 0.1 * np.exp(0.1 * (zf[t] - 12.0))))
+        nxt = ncl.index_to_ym(t + 1)
+        for j in range(1000):
+            loan += 1
+            rows.append(row(loan, ym, 1))
+            if j < n_def:
+                rows.append(row(loan, nxt, 2, bucket="90+", status="default", days=90))
+    df = make_df(rows)
+    beta, zbar, n = ncl.estimate_macro_sensitivity(df, ncl.first_defaults(df), {"0": 0.1}, z,
+                                                   ncl.ym_index("2012-01"), ncl.ym_index("2012-12"))
+    assert n == 12
+    assert beta == pytest.approx(0.1, abs=0.01)
+    assert zf.loc[ncl.ym_index("2012-01"):ncl.ym_index("2012-12")].min() < zbar < zf.max()
+
+
+def test_forward_looking_with_zero_beta_matches_ttc():
+    df = discount_fixture()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd)
+    plain = ncl.compute_ecl(df, p, fd)
+    p.forward_looking = fl_dict(beta=0.0)
+    macro = pd.Series(15.0, index=df["mi"].unique())
+    fl = ncl.compute_ecl(df, p, fd, macro=macro)
+    assert fl["ecl"].tolist() == pytest.approx(plain["ecl"].tolist())
+    # Только базовый сценарий и фактор на уровне z̄ — тоже TTC
+    p.forward_looking = fl_dict(beta=0.2, weights=(1.0,), shifts=(0.0,))
+    at_mean = ncl.compute_ecl(df, p, fd, macro=pd.Series(10.0, index=df["mi"].unique()))
+    assert at_mean["ecl"].tolist() == pytest.approx(plain["ecl"].tolist())
+
+
+def test_negative_scenario_weight_raises_reserve_and_pd_capped():
+    df = discount_fixture()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd)
+    macro = pd.Series(10.0, index=df["mi"].unique())
+    totals = []
+    for w_neg in (0.0, 0.3, 0.6):
+        p.forward_looking = fl_dict(beta=0.2, weights=(1.0 - w_neg, w_neg), shifts=(0.0, 5.0))
+        ecl = ncl.compute_ecl(df, p, fd, macro=macro)
+        totals.append(ecl.loc[ecl["stage"] < 3, "ecl"].sum())
+        stage3 = ecl.loc[ecl["stage"] == 3, "ecl"].sum()
+    assert totals[0] < totals[1] < totals[2]
+    # Stage 3 не зависит от сценариев
+    p.forward_looking = {}
+    assert ncl.compute_ecl(df, p, fd).loc[lambda e: e["stage"] == 3, "ecl"].sum() == pytest.approx(stage3)
+    # PD ≤ 1 даже при большом множителе
+    a, b = ncl.forward_pd(np.array([0.5]), np.array([0.8]), np.array([[4.0]]), [1.0])
+    assert a[0] == 1.0 and b[0] == 1.0
+
+
+def test_forward_looking_requires_macro():
+    df = discount_fixture()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd)
+    p.forward_looking = fl_dict(beta=0.1)
+    with pytest.raises(ValueError):
+        ncl.compute_ecl(df, p, fd)
+
+
+def test_parameters_roundtrip_with_forward_looking(tmp_path):
+    from sqlalchemy import create_engine
+    df = discount_fixture()
+    macro = pd.Series({mi: 8.0 + 0.3 * (mi - df["mi"].min()) for mi in range(df["mi"].min(), df["mi"].max() + 30)})
+    res = ncl.run_ncl(df, "2012-01", "2012-12", scenarios=scen(), macro=macro)
+    fl = res["parameters"].forward_looking
+    assert fl["scenarios"][1] == {"name": "negative", "weight": 0.3, "rate_cbr_shift": 5.0}
+    engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ncl.save_results(engine, res)
+    assert ncl.load_results(engine)["parameters"] == res["parameters"]
+
+
+def test_backtest_forward_looking_does_not_look_ahead():
+    raw = backtest_rows()
+    macro = pd.Series({ncl.ym_index("2010-01") + i: 8.0 + 0.2 * i for i in range(72)})
+    full = ncl.backtest(ncl.prepare(raw), "2011-01", "2013-12", "2012-12", scen(), macro).set_index("bucket")
+    alt = raw.copy()
+    alt.loc[alt["period_month"] >= "2013-01", ["DPD_bucket", "status", "overdue_days"]] = ["0", "active", 0]
+    # другое будущее и другой путь макро после T — прогноз тот же
+    macro_alt = macro.where(macro.index <= ncl.ym_index("2012-12"), 30.0)
+    other = ncl.backtest(ncl.prepare(alt), "2011-01", "2013-12", "2012-12", scen(), macro_alt).set_index("bucket")
+    assert other.loc["0", "predicted_defaults_fl"] == pytest.approx(full.loc["0", "predicted_defaults_fl"])
+    assert full.loc["0", "predicted_defaults_fl"] == pytest.approx(
+        full.loc["0", "predicted_defaults"] * full.loc["0", "fl_multiplier"])
+
+
+def test_cli_forward_looking_json_db_and_dashboard(tmp_path):
+    import json
+    from credit_simulation.src import dashboard_app
+
+    db, engine = build_fact_db(tmp_path)
+    conn, out = f"sqlite:///{db}", tmp_path / "out"
+    ncl.main(["--conn", conn, "--outdir", str(out), "--start", "2012-01", "--end", "2013-12", "--forward-looking"])
+    saved = json.loads((out / "ncl_parameters.json").read_text(encoding="utf-8"))["forward_looking"]
+    loaded = ncl.load_results(engine)["parameters"].forward_looking
+    assert loaded["beta"] == pytest.approx(saved["beta"])
+    assert [s["weight"] for s in loaded["scenarios"]] == [s["weight"] for s in saved["scenarios"]]
+    tab = dashboard_app.build_ncl_tab(conn, "2012-01", "2013-12")
+    assert any("прогнозной поправкой" in str(getattr(c, "children", "")) for c in tab)

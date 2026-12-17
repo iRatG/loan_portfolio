@@ -5,6 +5,7 @@
 Запуск из корня проекта::
 
     python -m credit_simulation.src.ncl [--start 2010-01 --end 2015-12] [--outdir logs]
+                                        [--discount] [--forward-looking] [--backtest YYYY-MM]
 """
 from __future__ import annotations
 
@@ -12,15 +13,19 @@ import argparse
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from credit_simulation.src.generators.macro_calculator import interpolate_monthly_macro, load_macro_reference
+from credit_simulation.src.utils.settings import ScenarioSettings, load_ncl_scenarios
+
 PERFORMING_BUCKETS = ["0", "1-30", "31-60", "61-90"]
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SCENARIOS_PATH = PROJECT_ROOT / "credit_simulation" / "config" / "ncl_scenarios.json"
 NCL_TABLES = ("ncl_monthly", "ncl_annual", "ncl_parameters")
 MONTHLY_COLUMNS = [
     "period_month", "gross", "reserve", "write_offs", "recoveries", "s3_ead", "s3_reserve", "new_defaults",
@@ -52,6 +57,8 @@ class RiskParameters:
     ttd12: Dict[str, float] = field(default_factory=dict)        # среднее время до дефолта, мес. (горизонт 12)
     ttd_lifetime: Dict[str, float] = field(default_factory=dict)  # то же для lifetime
     discounted: bool = False
+    # Прогнозная поправка (change ncl-forward-looking): beta, z_mean, сценарии; пусто — TTC
+    forward_looking: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def recovery_tail(self) -> np.ndarray:
@@ -152,6 +159,90 @@ def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.
 
 
 # ----------------------------------------------------------------------------
+# Прогнозная поправка PD (макросценарии)
+# ----------------------------------------------------------------------------
+
+def load_macro_series(driver: str = "rate_cbr", project_root: Path = PROJECT_ROOT,
+                      end_year: int = 2035) -> pd.Series:
+    """Помесячный ряд макрофактора из macro_reference.json (интерполяция как в модулях 1–2), индекс mi."""
+    anchors = load_macro_reference(project_root / "credit_simulation" / "config" / "macro_reference.json")
+    start_year = int(min(anchors)[:4])
+    monthly = interpolate_monthly_macro(anchors, start_year, end_year)
+    return pd.Series({ym_index(k[:7]): float(getattr(v, driver)) for k, v in monthly.items()}).sort_index()
+
+
+def forward_average(z: pd.Series, horizon: int) -> pd.Series:
+    """Среднее значение фактора за месяцы t+1 … t+horizon (NaN, если ряд короче)."""
+    z = z.sort_index()
+    return z.rolling(horizon).mean().shift(-horizon)
+
+
+def estimate_macro_sensitivity(df: pd.DataFrame, fd: pd.DataFrame, pd12: Dict[str, float], z: pd.Series,
+                               start_mi: int, end_mi: int, horizon: int = 12) -> Tuple[float, float, int]:
+    """Чувствительность β дефолтов к макро: WLS log(факт / TTC-прогноз) месяца t на среднее фактора за t+1 … t+h.
+
+    Факт — число активных кредитов месяца t с первым дефолтом в t+1 … t+12; прогноз — Σ PD12 TTC
+    их бакетов; веса — прогноз. Возвращает (β, z̄ — взвешенное среднее фактора, число месяцев).
+    """
+    act = df[(df["status"] == "active") & df["mi"].between(start_mi, end_mi)]
+    dmi = act["loan_id"].map(fd["default_mi"])
+    hit = (dmi > act["mi"]) & (dmi <= act["mi"] + 12)
+    g = pd.DataFrame({
+        "a": hit.groupby(act["mi"]).sum(),
+        "e": act["DPD_bucket"].map(pd12).fillna(0.0).groupby(act["mi"]).sum(),
+    })
+    g["zf"] = forward_average(z, horizon).reindex(g.index)
+    g = g[(g["a"] > 0) & (g["e"] > 0) & g["zf"].notna()]
+    if g.empty:
+        return 0.0, float(z.mean()), 0
+    w = g["e"].to_numpy(float)
+    zbar = float(np.average(g["zf"], weights=w))
+    x = g["zf"].to_numpy(float) - zbar
+    y = np.log(g["a"].to_numpy(float) / g["e"].to_numpy(float))
+    sxx = float(np.sum(w * x * x))
+    if len(g) < 3 or sxx <= 1e-12:
+        return 0.0, zbar, int(len(g))
+    beta = float(np.sum(w * x * (y - np.average(y, weights=w))) / sxx)
+    return beta, zbar, int(len(g))
+
+
+def forward_looking_settings(df: pd.DataFrame, fd: pd.DataFrame, pd12: Dict[str, float], z: pd.Series,
+                             sc: ScenarioSettings, start_mi: int, end_mi: int) -> Dict[str, Any]:
+    beta, zbar, n = estimate_macro_sensitivity(df, fd, pd12, z, start_mi, end_mi, sc.horizon_months)
+    return {"driver": sc.driver, "horizon_months": sc.horizon_months, "beta": beta, "z_mean": zbar,
+            "months": n, "multiplier_bounds": [float(b) for b in sc.multiplier_bounds],
+            "scenarios": [s.dict() for s in sc.scenarios]}
+
+
+def scenario_multipliers(z_now: np.ndarray, fl: Dict[str, Any]) -> np.ndarray:
+    """Множители PD12 по сценариям, форма (сценарии × строки): exp(β·(z_T + Δ_s − z̄)) в границах."""
+    lo, hi = fl["multiplier_bounds"]
+    shifts = np.array([s["rate_cbr_shift"] for s in fl["scenarios"]], dtype=float)[:, None]
+    z = np.asarray(z_now, dtype=float)[None, :]
+    return np.clip(np.exp(fl["beta"] * (z + shifts - fl["z_mean"])), lo, hi)
+
+
+def forward_pd(pd12: np.ndarray, pdl: np.ndarray, mult: np.ndarray,
+               weights: Sequence[float]) -> Tuple[np.ndarray, np.ndarray]:
+    """Взвешенные по сценариям PD12 и PD lifetime.
+
+    PD12_s = min(1, PD12 × M_s); поправка lifetime — только на первый год: PDL_s = PDL + (PD12_s − PD12).
+    """
+    pd12 = np.asarray(pd12, dtype=float)[None, :]
+    pdl = np.asarray(pdl, dtype=float)[None, :]
+    pd12_s = np.minimum(1.0, pd12 * mult)
+    pdl_s = np.clip(pdl + pd12_s - pd12, 0.0, 1.0)
+    w = np.asarray(weights, dtype=float)[:, None]
+    return (w * pd12_s).sum(axis=0), (w * pdl_s).sum(axis=0)
+
+
+def weighted_multiplier(z_now: float, fl: Dict[str, Any]) -> float:
+    """Средневзвешенный множитель PD12 при значении фактора z_now (для отчётов)."""
+    m = scenario_multipliers(np.array([z_now]), fl)[:, 0]
+    return float(np.dot([s["weight"] for s in fl["scenarios"]], m))
+
+
+# ----------------------------------------------------------------------------
 # ECL и агрегаты
 # ----------------------------------------------------------------------------
 
@@ -167,11 +258,13 @@ def discounted_tail(curve: List[float], k: np.ndarray, r: np.ndarray) -> np.ndar
 
 
 def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
-                monthly_rate: Optional[pd.Series] = None) -> pd.DataFrame:
+                monthly_rate: Optional[pd.Series] = None, macro: Optional[pd.Series] = None) -> pd.DataFrame:
     """Стадия и ECL каждой строки факта.
 
     ``monthly_rate`` — месячная ставка кредита (interest_rate / 1200), индекс loan_id.
     Если задана, ECL дисконтируется (design.md change ``ncl-discounting``).
+    Если ``params.forward_looking`` не пусто, PD взвешиваются по макросценариям; ``macro`` —
+    ряд фактора по месяцам (индекс mi), design.md change ``ncl-forward-looking``.
     """
     ead = df["balance_principal"] + df["overdue_interest"]
     s3 = (df["overdue_days"] >= 90) | (df["status"] == "default")
@@ -180,6 +273,14 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
 
     pd12 = df["DPD_bucket"].map(params.pd12).fillna(0.0)
     pdl = df["DPD_bucket"].map(params.pd_lifetime).fillna(0.0)
+    fl = params.forward_looking
+    if fl:
+        if macro is None:
+            raise ValueError("для прогнозного ECL нужен ряд макрофактора (macro)")
+        z_now = df["mi"].map(macro).fillna(fl["z_mean"]).to_numpy(dtype=float)
+        a, b = forward_pd(pd12.to_numpy(dtype=float), pdl.to_numpy(dtype=float), scenario_multipliers(z_now, fl),
+                          [s["weight"] for s in fl["scenarios"]])
+        pd12, pdl = pd.Series(a, index=df.index), pd.Series(b, index=df.index)
     k = (df["MOB"] - df["loan_id"].map(fd["default_mob"])).fillna(0).clip(lower=0).astype(int).to_numpy()
     ead_def = df["loan_id"].map(fd["ead"]).fillna(ead)
 
@@ -259,15 +360,21 @@ def load_monthly_rates(engine: Engine) -> pd.Series:
     return (r.set_index("loan_id")["interest_rate"] / 1200.0).astype(float)
 
 
-def run_ncl(df: pd.DataFrame, start: str, end: str, monthly_rate: Optional[pd.Series] = None) -> dict:
+def run_ncl(df: pd.DataFrame, start: str, end: str, monthly_rate: Optional[pd.Series] = None,
+            scenarios: Optional[ScenarioSettings] = None, macro: Optional[pd.Series] = None) -> dict:
     """Полный расчёт: параметры, помесячные и годовые показатели в окне [start, end].
 
-    С ``monthly_rate`` ECL дисконтируется по ставке кредита.
+    С ``monthly_rate`` ECL дисконтируется по ставке кредита. Со ``scenarios`` PD взвешиваются
+    по макросценариям (β оценивается на том же окне); ``macro`` по умолчанию — из macro_reference.json.
     """
     fd = first_defaults(df)
     params = estimate_parameters(df, start, end, fd)
     params.discounted = monthly_rate is not None
-    monthly = monthly_ncl(compute_ecl(df, params, fd, monthly_rate), fd)
+    if scenarios is not None:
+        macro = load_macro_series(scenarios.driver) if macro is None else macro
+        params.forward_looking = forward_looking_settings(df, fd, params.pd12, macro, scenarios,
+                                                          ym_index(start), ym_index(end))
+    monthly = monthly_ncl(compute_ecl(df, params, fd, monthly_rate, macro), fd)
     s, e = ym_index(start), ym_index(end)
     monthly = monthly[monthly["mi"].between(s, e)].drop(columns=["mi"]).reset_index(drop=True)
     return {"parameters": params, "monthly": monthly, "annual": annual_ncl(monthly)}
@@ -281,12 +388,14 @@ class HorizonUnavailable(ValueError):
     """В данных нет 12 месяцев после даты backtest."""
 
 
-def backtest(df: pd.DataFrame, start: str, end: str, asof: str) -> pd.DataFrame:
+def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
+             scenarios: Optional[ScenarioSettings] = None, macro: Optional[pd.Series] = None) -> pd.DataFrame:
     """PD12, оценённая по данным до ``asof``, против фактических дефолтов следующих 12 месяцев.
 
     Окно оценки PD — от ``start`` до asof−12 (исход наблюдений полностью виден к asof);
     LGD — по дефолтам с завершённым к asof взысканием. Для сравнения выводится PD12,
-    оценённая на всём окне ``start`` … ``end`` (in-sample).
+    оценённая на всём окне ``start`` … ``end`` (in-sample). Со ``scenarios`` добавляется прогноз
+    с макропоправкой: β по тому же окну, фактор — его значение на дату asof.
     """
     t = ym_index(asof)
     if int(df["mi"].max()) < t + 12:
@@ -300,17 +409,27 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str) -> pd.DataFrame:
     dmi = snap["loan_id"].map(fd_full["default_mi"])
     defaulted = (dmi > t) & (dmi <= t + 12)
     pd12 = snap["DPD_bucket"].map(oos.pd12).fillna(0.0)
+    pd12_fl = pd.Series(np.nan, index=snap.index)
+    fl: Dict[str, Any] = {}
+    if scenarios is not None:
+        macro = load_macro_series(scenarios.driver) if macro is None else macro
+        fl = forward_looking_settings(known, first_defaults(known), oos.pd12, macro[macro.index <= t], scenarios,
+                                      ym_index(start), t - 12)
+        z_t = float(macro.get(t, fl["z_mean"]))
+        pd12_fl = pd12 * weighted_multiplier(z_t, fl)  # PD12 ≪ 1, ограничение min(1, ·) не срабатывает
     ead_t = snap["balance_principal"] + snap["overdue_interest"]
     frame = pd.DataFrame({
         "bucket": snap["DPD_bucket"],
         "loans": 1,
         "predicted_defaults": pd12,
+        "predicted_defaults_fl": pd12_fl,
         "actual_defaults": defaulted.astype(int),
         "predicted_default_ead": pd12 * ead_t,
         "actual_default_ead": snap["loan_id"].map(fd_full["ead"]).where(defaulted, 0.0),
         "ead_t": ead_t,
     })
-    g = frame.groupby("bucket").sum().reindex(PERFORMING_BUCKETS, fill_value=0)
+    g = frame.groupby("bucket").sum(min_count=1).reindex(PERFORMING_BUCKETS)
+    g[["loans", "actual_defaults"]] = g[["loans", "actual_defaults"]].fillna(0).astype(int)
     g.loc["всего"] = g.sum()
     g["pd12_out_of_sample"] = [oos.pd12[b] for b in PERFORMING_BUCKETS] + [np.nan]
     g["pd12_in_sample"] = [full.pd12[b] for b in PERFORMING_BUCKETS] + [np.nan]
@@ -318,6 +437,9 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str) -> pd.DataFrame:
     g["actual_to_predicted"] = g["actual_defaults"] / g["predicted_defaults"].where(g["predicted_defaults"] > 0)
     g["actual_to_predicted_ead"] = g["actual_default_ead"] / g["predicted_default_ead"].where(
         g["predicted_default_ead"] > 0)
+    g["actual_to_predicted_fl"] = g["actual_defaults"] / g["predicted_defaults_fl"].where(g["predicted_defaults_fl"] > 0)
+    g["fl_beta"] = fl.get("beta", np.nan)
+    g["fl_multiplier"] = weighted_multiplier(z_t, fl) if fl else np.nan
     g["lgd_out_of_sample"] = oos.lgd
     g["lgd_in_sample"] = full.lgd
     g = g.reset_index()
@@ -325,7 +447,8 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str) -> pd.DataFrame:
     g["pd_window"] = f"{oos.window_start}..{oos.window_end}"
     return g[["asof", "bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults",
               "actual_defaults", "actual_default_rate", "actual_to_predicted", "predicted_default_ead",
-              "actual_default_ead", "actual_to_predicted_ead", "lgd_out_of_sample", "lgd_in_sample", "pd_window"]]
+              "actual_default_ead", "actual_to_predicted_ead", "lgd_out_of_sample", "lgd_in_sample", "pd_window",
+              "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_multiplier"]]
 
 
 # ----------------------------------------------------------------------------
@@ -341,6 +464,14 @@ def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
         rows.append(("ttd12", b, p.ttd12.get(b, 0.0), p.pd_observations[b]))
         rows.append(("ttd_lifetime", b, p.ttd_lifetime.get(b, 0.0), p.pd_observations[b]))
     rows += [("recovery", str(j), r, p.defaults_for_lgd) for j, r in enumerate(p.recovery_curve, start=1)]
+    fl = p.forward_looking
+    if fl:
+        rows += [("fl_beta", fl["driver"], fl["beta"], fl["months"]), ("fl_z_mean", fl["driver"], fl["z_mean"], None),
+                 ("fl_horizon", "all", float(fl["horizon_months"]), None),
+                 ("fl_bounds", "low", fl["multiplier_bounds"][0], None),
+                 ("fl_bounds", "high", fl["multiplier_bounds"][1], None)]
+        for sc in fl["scenarios"]:
+            rows += [("fl_weight", sc["name"], sc["weight"], None), ("fl_shift", sc["name"], sc["rate_cbr_shift"], None)]
     return pd.DataFrame(rows, columns=["parameter", "key", "value", "observations"])
 
 
@@ -352,6 +483,16 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
     t12, tl, disc = by_key("ttd12"), by_key("ttd_lifetime"), by_key("discounted")
     rec = by_key("recovery")
     rec = rec.set_index(rec.index.astype(int)).sort_index()
+    fl: Dict[str, Any] = {}
+    beta = by_key("fl_beta")
+    if not beta.empty:
+        weights, shifts, bounds = by_key("fl_weight"), by_key("fl_shift"), by_key("fl_bounds")
+        fl = {"driver": str(beta.index[0]), "horizon_months": int(by_key("fl_horizon")["value"].iloc[0]),
+              "beta": float(beta["value"].iloc[0]), "z_mean": float(by_key("fl_z_mean")["value"].iloc[0]),
+              "months": int(beta["observations"].iloc[0]),
+              "multiplier_bounds": [float(bounds.at["low", "value"]), float(bounds.at["high", "value"])],
+              "scenarios": [{"name": str(n), "weight": float(weights.at[n, "value"]),
+                             "rate_cbr_shift": float(shifts.at[n, "value"])} for n in weights.index]}
     return RiskParameters(
         window_start=str(by_key("window_start").index[0]),
         window_end=str(by_key("window_end").index[0]),
@@ -364,6 +505,7 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
         ttd12={b: float(t12.at[b, "value"]) for b in PERFORMING_BUCKETS if b in t12.index},
         ttd_lifetime={b: float(tl.at[b, "value"]) for b in PERFORMING_BUCKETS if b in tl.index},
         discounted=bool(disc["value"].iloc[0]) if not disc.empty else False,
+        forward_looking=fl,
     )
 
 
@@ -406,6 +548,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--end", default="2015-12")
     parser.add_argument("--discount", action="store_true",
                         help="дисконтировать ECL по ставке кредита (interest_rate / 12)")
+    parser.add_argument("--forward-looking", action="store_true",
+                        help="взвесить PD по макросценариям из --scenarios")
+    parser.add_argument("--scenarios", default=str(SCENARIOS_PATH), help="файл макросценариев (JSON)")
     parser.add_argument("--backtest", metavar="YYYY-MM",
                         help="проверка вне выборки: PD12 по данным до даты против дефолтов следующих 12 мес.")
     args = parser.parse_args(argv)
@@ -415,10 +560,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     if df.empty:
         print("credit_fact_history пуста. Запустите модули 1 и 2.")
         return
+    scenarios = load_ncl_scenarios(Path(args.scenarios)) if args.forward_looking else None
     if args.backtest:
-        run_backtest_cli(df, args)
+        run_backtest_cli(df, args, scenarios)
         return
-    res = run_ncl(df, args.start, args.end, load_monthly_rates(engine) if args.discount else None)
+    res = run_ncl(df, args.start, args.end, load_monthly_rates(engine) if args.discount else None, scenarios)
     out = Path(args.outdir)
     out.mkdir(parents=True, exist_ok=True)
     res["monthly"].to_csv(out / "ncl_monthly.csv", index=False)
@@ -431,14 +577,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     print(f"LGD = {p.lgd:.1%} (по {p.defaults_for_lgd} дефолтам); "
           f"дисконтирование: {'да' if p.discounted else 'нет'}")
     print("PD12:", {b: round(v, 4) for b, v in p.pd12.items()})
+    if p.forward_looking:
+        fl = p.forward_looking
+        z_end = float(load_macro_series(fl["driver"]).get(ym_index(args.end), fl["z_mean"]))
+        print(f"Прогнозная поправка: beta = {fl['beta']:.4f} на 1 п.п. {fl['driver']} (по {fl['months']} мес.), "
+              f"средний фактор {fl['z_mean']:.2f}; множитель PD12 на {args.end}: {weighted_multiplier(z_end, fl):.3f}")
     cols = ["year", "cor", "ncl_rate", "coverage_end", "stage3_share_end", "new_defaults"]
     print(res["annual"][cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
     print(f"Сохранено в {out} и в таблицы {', '.join(NCL_TABLES)}")
 
 
-def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace) -> None:
+def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace,
+                     scenarios: Optional[ScenarioSettings] = None) -> None:
     try:
-        bt = backtest(df, args.start, args.end, args.backtest)
+        bt = backtest(df, args.start, args.end, args.backtest, scenarios)
     except HorizonUnavailable as exc:
         print(f"Горизонт проверки недоступен. {exc}")
         return
@@ -447,6 +599,9 @@ def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace) -> None:
     bt.to_csv(out / "ncl_backtest.csv", index=False)
     cols = ["bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults", "actual_defaults",
             "actual_to_predicted", "actual_to_predicted_ead"]
+    if scenarios is not None:
+        cols += ["predicted_defaults_fl", "actual_to_predicted_fl"]
+        print(f"Макропоправка: beta = {bt['fl_beta'].iloc[0]:.4f}, множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
     print(f"Backtest на {args.backtest}: PD по окну {bt['pd_window'].iloc[0]}, "
           f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%})")
     print(bt[cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))

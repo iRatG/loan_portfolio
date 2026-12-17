@@ -128,8 +128,19 @@ def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -
         html.P(f"LGD = {p.lgd:.1%} по {p.defaults_for_lgd} закрытым дефолтам; "
                f"кривая взыскания — {len(p.recovery_curve)} мес.; "
                f"ECL {'дисконтирован по ставке кредита' if p.discounted else 'без дисконтирования'}."),
+        html.P(forward_looking_text(p)),
         param_table,
     ]
+
+
+def forward_looking_text(p: ncl.RiskParameters) -> str:
+    """Описание прогнозной поправки PD для вкладки NCL."""
+    fl = p.forward_looking
+    if not fl:
+        return "PD через цикл (TTC), без макросценариев."
+    sc = ", ".join(f"{s['name']} {s['weight']:.0%} ({s['rate_cbr_shift']:+g} п.п.)" for s in fl["scenarios"])
+    return (f"PD с прогнозной поправкой: β = {fl['beta']:.3f} на 1 п.п. ставки ЦБ, z̄ = {fl['z_mean']:.2f}; "
+            f"сценарии: {sc}.")
 
 
 def build_app(conn: str, cfg_path: Path) -> dash.Dash:
