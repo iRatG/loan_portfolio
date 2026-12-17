@@ -20,7 +20,10 @@ def _check_bucket_keys(v: Dict[str, object], what: str) -> None:
 
 
 class CollectionsSettings(BaseModel):
-    bucket_priority: Literal["fact", "max", "intent"] = "max"
+    # installments — бакет и дефолт по деньгам, матрица задаёт целевой бакет (change money-driven-delinquency);
+    # policy — прежняя модель: доли оплаты по intent-бакету, итоговый бакет по bucket_priority
+    payment_model: Literal["installments", "policy"] = "installments"
+    bucket_priority: Literal["fact", "max", "intent"] = "fact"
     dpd_mode: Literal["age_oldest", "cap_to_bucket"] = "age_oldest"
     escalation_after_n_missed_principal: int = Field(3, ge=0)
     p_cure_by_bucket: Dict[str, float]
@@ -48,6 +51,12 @@ class CollectionsSettings(BaseModel):
             if any(not 0.0 <= x <= 1.0 for x in fr):
                 raise ValueError(f"payment_policy_by_bucket[{b}]: доли должны быть в [0, 1]")
         return v
+
+    @model_validator(mode="after")
+    def installments_use_fact_bucket(self) -> "CollectionsSettings":
+        if self.payment_model == "installments" and self.bucket_priority != "fact":
+            raise ValueError("payment_model = installments: бакет считается только по деньгам, нужен bucket_priority = fact")
+        return self
 
 
 class SimulationSettings(BaseModel):

@@ -58,9 +58,9 @@ class CheckResult:
 def load_issues(engine: Engine) -> pd.DataFrame:
     with engine.begin() as conn:
         return pd.read_sql(
-            text("SELECT loan_id, cohort_month, loan_amount FROM loan_issue"),
+            text("SELECT loan_id, cohort_month, issue_date, loan_amount FROM loan_issue"),
             conn,
-            parse_dates=["cohort_month"],
+            parse_dates=["cohort_month", "issue_date"],
         )
 
 
@@ -74,7 +74,7 @@ def load_macro(engine: Engine) -> pd.DataFrame:
 def load_facts(engine: Engine) -> pd.DataFrame:
     cols = (
         "loan_id, period_month, MOB, DPD_bucket, overdue_days, status, balance_principal, "
-        "overdue_interest, paid_principal, paid_interest, actual_payment, recovery_amount, "
+        "overdue_principal, overdue_interest, paid_principal, paid_interest, actual_payment, recovery_amount, "
         "write_off_principal"
     )
     with engine.begin() as conn:
@@ -177,6 +177,34 @@ def check_fact_integrity(facts: pd.DataFrame, issues: pd.DataFrame) -> List[Chec
     return out
 
 
+def check_money_consistency(facts: pd.DataFrame, issues: pd.DataFrame) -> List[CheckResult]:
+    """Бакет, DPD и дефолт следуют из денег (ADR 0004, 0006, 0010; аудит К1)."""
+    out: List[CheckResult] = []
+    issued = facts["loan_id"].map(issues.set_index("loan_id")["issue_date"])
+    age = (facts["period_month"] - issued).dt.days
+    too_old = facts[facts["overdue_days"] > age]
+    out.append(CheckResult(
+        "DPD не больше возраста кредита", "money", int(len(too_old)), "0 строк", too_old.empty,
+        {"max_excess_days": int((too_old["overdue_days"] - age[too_old.index]).max()) if not too_old.empty else 0},
+    ))
+
+    active = facts[facts["status"] == "active"]
+    no_debt = active[(active["DPD_bucket"] != "0")
+                     & (active["overdue_principal"] <= 0) & (active["overdue_interest"] <= 0)]
+    out.append(CheckResult(
+        "Просроченный бакет — только при просроченном долге", "money", int(len(no_debt)), "0 строк", no_debt.empty,
+        {"by_bucket": no_debt["DPD_bucket"].value_counts().to_dict()},
+    ))
+
+    first = facts[facts["status"] == "default"].groupby("loan_id").head(1)
+    early = first[first["overdue_days"] <= 90]
+    out.append(CheckResult(
+        "Дефолт только при просрочке больше 90 дней", "money", int(len(early)),
+        f"0 из {len(first)} первых дефолтов", early.empty,
+    ))
+    return out
+
+
 # ----------------------------------------------------------------------------
 # Реакция на драйверы
 # ----------------------------------------------------------------------------
@@ -247,6 +275,18 @@ def check_ncl(ncl_facts: pd.DataFrame, start: str = "2010-01", end: str = "2015-
         f"Покрытие Stage 3 на {end_row['period_month']:%Y-%m}", "ncl", round(cov, 4), "[0.4, 1.0]",
         bool(0.4 <= cov <= 1.0), {"lgd": round(res["parameters"].lgd, 4)},
     ))
+
+    # Тождество резервов: за всю жизнь портфеля резерв возвращается к нулю, поэтому
+    # Σ provision charge = Σ списаний (параметры окна, ECL — на всём горизонте факта)
+    fd = ncl.first_defaults(ncl_facts)
+    full = ncl.monthly_ncl(ncl.compute_ecl(ncl_facts, res["parameters"], fd), fd)
+    charge, write_offs = float(full["provision_charge"].sum()), float(full["write_offs"].sum())
+    end_reserve = float(full["reserve"].iloc[-1])
+    out.append(CheckResult(
+        "Σ provision charge = Σ списаний за всю жизнь портфеля", "ncl",
+        {"charge": round(charge, 2), "write_offs": round(write_offs, 2), "end_reserve": round(end_reserve, 2)},
+        "расхождение ≤ 1 руб.", bool(abs(charge - write_offs) <= 1.0),
+    ))
     return out
 
 
@@ -276,6 +316,7 @@ def run_checks(engine: Engine) -> List[CheckResult]:
 
     guarded("issuance", lambda: check_issuance(issues, load_macro(engine)))
     guarded("fact", lambda: check_fact_integrity(facts, issues))
+    guarded("money", lambda: check_money_consistency(facts, issues))
     guarded("drivers", lambda: check_drivers(facts))
     guarded("ncl", lambda: check_ncl(ncl.load_facts(engine)))
     return results

@@ -18,7 +18,8 @@ beta_employment = 0.12
 gamma_macro = 0.05
 
 [collections]
-bucket_priority = "max"           # fact|max|intent
+payment_model = "installments"    # installments|policy (policy — модель до change money-driven-delinquency)
+bucket_priority = "fact"          # fact|max|intent; для installments только fact
 dpd_mode = "age_oldest"           # age_oldest|cap_to_bucket
 escalation_after_n_missed_principal = 3
 p_cure_by_bucket = {"1-30"=0.25, "31-60"=0.15, "61-90"=0.08, "90+"=0.04}
@@ -61,10 +62,11 @@ beta_employment = "Чувствительность к занятости."
 gamma_macro = "Модуль 2: рост вероятности ухудшения при падении макро-индекса ниже 1 (×(1 + 10·γ·(1 − индекс)))."
 
 [descriptions.collections]
-bucket_priority = "Итоговый бакет: intent (по матрице), fact (по DPD) или max (худший из двух)."
+payment_model = "installments: бакет и дефолт по возрасту неоплаченных взносов, матрица задаёт целевой бакет; policy: доли оплаты по intent-бакету (прежняя модель)."
+bucket_priority = "Итоговый бакет: intent (по матрице), fact (по DPD) или max (худший из двух). Для installments — только fact."
 dpd_mode = "Возраст просрочки: age_oldest — по старейшей неоплаченной сумме; cap_to_bucket — плюс ограничение верхней границей бакета."
-escalation_after_n_missed_principal = "Через N месяцев подряд с непогашенным телом бакет не лучше 30×N дней (0 — выключено)."
-p_cure_by_bucket = "Вероятность cure (сверхплатежа в пределах просрочки) по intent-бакету."
+escalation_after_n_missed_principal = "Через N месяцев подряд с непогашенным телом бакет не лучше 30×N дней (0 — выключено). Только для policy."
+p_cure_by_bucket = "Вероятность cure (сверхплатежа в пределах просрочки) по intent-бакету. Только для policy: в installments cure — переход матрицы в лучший бакет."
 typical_cure_multiple = "Размер сверхплатежа cure в аннуитетах (ограничен суммой просрочки)."
 intent_worsen_multiplier_2014_2015 = "Дополнительный множитель вероятностей ухудшения в 2014–2015 (1.0 — без поправки)."
 max_worsen_steps_per_month = "Максимум ступеней ухудшения intent-бакета за месяц (0 — без ограничения)."

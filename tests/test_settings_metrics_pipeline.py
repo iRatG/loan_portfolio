@@ -226,3 +226,63 @@ def test_dashboard_uses_analysis_definitions(tmp_path):
     m = an.compute_all(an.load_facts(conn), an.load_issues(conn))
     pd.testing.assert_frame_equal(par.rename(columns={"pm": "period_month"}), m["par"])
     pd.testing.assert_frame_equal(cure.rename(columns={"pm": "period_month"}), m["cure_rates"])
+
+
+# ----------------------------------------------------------------------------
+# Согласованность бакета с деньгами (аудит К1): проверки validation
+# ----------------------------------------------------------------------------
+
+def _money_frames(**bad):
+    import pandas as pd
+    issues = pd.DataFrame({"loan_id": [1], "issue_date": pd.to_datetime(["2011-03-10"]),
+                           "loan_amount": [100.0], "cohort_month": pd.to_datetime(["2011-03-01"])})
+    facts = pd.DataFrame({
+        "loan_id": [1, 1, 1, 1, 1],
+        "MOB": [0, 1, 2, 3, 4],
+        "period_month": pd.to_datetime(["2011-03-31", "2011-04-30", "2011-05-31", "2011-06-30", "2011-07-31"]),
+        "DPD_bucket": ["0", "1-30", "31-60", "61-90", "90+"],
+        "overdue_days": [0, 20, 51, 81, 112],
+        "status": ["active", "active", "active", "active", "default"],
+        "overdue_principal": [0.0, 5.0, 10.0, 15.0, 20.0],
+        "overdue_interest": [0.0, 1.0, 2.0, 3.0, 4.0],
+    })
+    for col, (i, v) in bad.items():
+        facts.loc[i, col] = v
+    return facts, issues
+
+
+def _money_check(facts, issues, name):
+    from credit_simulation.src import validation
+    return next(r for r in validation.check_money_consistency(facts, issues) if r.name.startswith(name))
+
+
+def test_money_consistency_passes_on_consistent_history():
+    from credit_simulation.src import validation
+    facts, issues = _money_frames()
+    assert all(r.passed for r in validation.check_money_consistency(facts, issues))
+
+
+def test_money_consistency_flags_dpd_above_loan_age():
+    facts, issues = _money_frames(overdue_days=(1, 25))   # 30.04 − 10.03 = 51 день — норма; 25 ≤ 51
+    assert _money_check(facts, issues, "DPD не больше возраста").passed
+    facts, issues = _money_frames(overdue_days=(1, 60))
+    assert not _money_check(facts, issues, "DPD не больше возраста").passed
+
+
+def test_money_consistency_flags_bucket_without_debt_and_early_default():
+    facts, issues = _money_frames(overdue_principal=(2, 0.0), overdue_interest=(2, 0.0))
+    assert not _money_check(facts, issues, "Просроченный бакет").passed
+    facts, issues = _money_frames(overdue_days=(4, 90))
+    assert not _money_check(facts, issues, "Дефолт только").passed
+
+
+def test_validation_money_and_reserve_identity_on_simulated_db(sim_db):
+    """Сгенерированная база: проверки денег проходят, Σ provision charge = Σ списаний за всю жизнь портфеля."""
+    from sqlalchemy import create_engine
+    from credit_simulation.src import ncl, validation
+    engine = create_engine(f"sqlite:///{sim_db}")
+    money = validation.check_money_consistency(validation.load_facts(engine), validation.load_issues(engine))
+    assert all(r.passed for r in money), [(r.name, r.value) for r in money if not r.passed]
+    res = validation.check_ncl(ncl.load_facts(engine))
+    ident = next(r for r in res if r.name.startswith("Σ provision charge"))
+    assert ident.passed, ident.value
