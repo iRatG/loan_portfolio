@@ -336,7 +336,8 @@ def scen(weights=(0.6, 0.3, 0.1), shifts=(0.0, 5.0, -2.0), bounds=(0.25, 4.0)):
 def fl_dict(beta, z_mean=10.0, **kw):
     sc = scen(**kw)
     return {"driver": "rate_cbr", "horizon_months": 12, "beta": beta, "z_mean": z_mean, "months": 12,
-            "multiplier_bounds": list(sc.multiplier_bounds), "scenarios": [s.model_dump() for s in sc.scenarios]}
+            "z_range": 5.0, "multiplier_bounds": list(sc.multiplier_bounds),
+            "scenarios": [s.model_dump() for s in sc.scenarios]}
 
 
 def test_forward_average():
@@ -458,3 +459,104 @@ def test_cli_forward_looking_json_db_and_dashboard(tmp_path):
     assert [s["weight"] for s in loaded["scenarios"]] == [s["weight"] for s in saved["scenarios"]]
     tab = dashboard_app.build_ncl_tab(conn, "2012-01", "2013-12")
     assert any("прогнозной поправкой" in str(getattr(c, "children", "")) for c in tab)
+
+
+# ----------------------------------------------------------------------------
+# PD по бакету × группе MOB (change ncl-pd-by-mob, #34)
+# ----------------------------------------------------------------------------
+
+def test_mob_band_labels():
+    bands = ncl.mob_band(pd.Series([0, 6, 7, 12, 13, 24, 25, 80]))
+    assert bands.tolist() == ["0-6", "0-6", "7-12", "7-12", "13-24", "13-24", "25+", "25+"]
+
+
+def seasoning_rows(young_default_share=0.0, old_default_share=0.2, n=200, start=(2012, 1), months_n=12):
+    """Каждый месяц n новых кредитов с MOB 1 и n «старых» с MOB 30; дефолтят только доли каждой группы."""
+    rows, loan = [], 0
+    for ym in months(*start, months_n):
+        t = ncl.ym_index(ym)
+        nxt = ncl.index_to_ym(t + 1)
+        for mob, share in ((1, young_default_share), (30, old_default_share)):
+            for j in range(n):
+                loan += 1
+                rows.append(row(loan, ym, mob))
+                if j < int(round(n * share)):
+                    rows.append(row(loan, nxt, mob + 1, bucket="90+", status="default", days=90))
+    return rows
+
+
+def test_pd_estimated_by_bucket_and_mob():
+    df = make_df(seasoning_rows())
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", min_segment_obs=100)
+    assert p.pd12["0"] == pytest.approx(0.1)                 # бакет целиком — как раньше
+    assert p.pd12_segments["0|0-6"] == pytest.approx(0.0)
+    assert p.pd12_segments["0|25+"] == pytest.approx(0.2)
+    assert p.segment_observations["0|25+"] == 12 * 200
+    for key, v in p.pd12_segments.items():
+        assert v <= p.pd_lifetime_segments[key] + 1e-12
+
+
+def test_small_segment_falls_back_to_bucket():
+    df = make_df(seasoning_rows())
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", min_segment_obs=10_000)
+    assert p.pd12_segments == {}
+    pd12, pdl = ncl.row_pd(df, p)
+    assert pd12[df["status"] == "active"].to_numpy() == pytest.approx(0.1)
+
+
+def test_ecl_uses_segment_pd():
+    df = make_df(seasoning_rows())
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd, min_segment_obs=100)
+    ecl = ncl.compute_ecl(df, p, fd)
+    young = ((df["MOB"] == 1) & (df["status"] == "active")).to_numpy()
+    old = ((df["MOB"] == 30) & (df["status"] == "active")).to_numpy()
+    assert ecl["ecl"][young].sum() == pytest.approx(0.0)
+    assert ecl["ecl"][old].to_numpy() == pytest.approx(0.2 * p.lgd * 1000.0)
+
+
+def test_beta_not_confounded_by_seasoning():
+    """Дефолты зависят только от MOB; молодых кредитов больше в начале, когда ставка ниже.
+    С PD по бакету β ловит взросление (> 0), с PD по бакету × MOB — нет (≈ 0)."""
+    rows, loan = [], 0
+    for k, ym in enumerate(months(2012, 1, 12)):
+        t = ncl.ym_index(ym)
+        nxt = ncl.index_to_ym(t + 1)
+        n_young, n_old = 300 - 20 * k, 60 + 20 * k        # портфель взрослеет
+        for mob, n, share in ((1, n_young, 0.02), (30, n_old, 0.2)):
+            for j in range(n):
+                loan += 1
+                rows.append(row(loan, ym, mob))
+                if j < int(round(n * share)):
+                    rows.append(row(loan, nxt, mob + 1, bucket="90+", status="default", days=90))
+    df = make_df(rows)
+    fd = ncl.first_defaults(df)
+    z = pd.Series({ncl.ym_index("2012-01") + i: 8.0 + 0.5 * i for i in range(36)})  # ставка растёт со временем
+    s, e = ncl.ym_index("2012-01"), ncl.ym_index("2012-12")
+    by_bucket = ncl.estimate_parameters(df, "2012-01", "2012-12", fd, min_segment_obs=10_000)
+    by_mob = ncl.estimate_parameters(df, "2012-01", "2012-12", fd, min_segment_obs=100)
+    beta_bucket, _, _ = ncl.estimate_macro_sensitivity(df, fd, by_bucket, z, s, e)
+    beta_mob, _, _ = ncl.estimate_macro_sensitivity(df, fd, by_mob, z, s, e)
+    assert beta_bucket > 0.05
+    assert abs(beta_mob) < 0.01
+
+
+def test_parameters_roundtrip_with_segments(tmp_path):
+    from sqlalchemy import create_engine
+    df = make_df(seasoning_rows())
+    res = ncl.run_ncl(df, "2012-01", "2012-12", min_segment_obs=100)
+    assert res["parameters"].pd12_segments
+    engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ncl.save_results(engine, res)
+    assert ncl.load_results(engine)["parameters"] == res["parameters"]
+
+
+def test_forward_looking_reports_factor_range():
+    """Диагностика: размах среднего фактора вперёд на окне оценки β (узкий размах — β ненадёжна)."""
+    df = make_df(seasoning_rows())
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd, min_segment_obs=100)
+    z = pd.Series({ncl.ym_index("2012-01") + i: 8.0 + 0.5 * i for i in range(36)})
+    fl = ncl.forward_looking_settings(df, fd, p, z, scen(), ncl.ym_index("2012-01"), ncl.ym_index("2012-12"))
+    zf = ncl.forward_average(z, 12).loc[ncl.ym_index("2012-01"):ncl.ym_index("2012-12")]
+    assert fl["z_range"] == pytest.approx(zf.max() - zf.min())

@@ -83,9 +83,10 @@ class CreditSimulationAgent:
     - ncl_annual: year, provision_charge, write_offs, recoveries, avg_gross, new_defaults, new_default_ead,
       reserve_end, coverage_end, stage3_share_end, stage3_coverage_end, cor (Cost of Risk года), ncl_rate
     - ncl_parameters: parameter ('pd12' | 'pd_lifetime' | 'ttd12' | 'ttd_lifetime' | 'recovery' | 'lgd' |
-      'discounted' | 'window_start' | 'window_end'), key (бакет '0'/'1-30'/'31-60'/'61-90', месяц j после дефолта,
-      'all' или месяц окна), value, observations. Если NCL считался с прогнозной поправкой, есть ещё строки
-      'fl_beta' (чувствительность PD к ставке ЦБ, key = 'rate_cbr'), 'fl_z_mean', 'fl_horizon', 'fl_bounds'
+      'discounted' | 'window_start' | 'window_end' | 'pd12_seg' | 'pd_lifetime_seg' | 'min_segment_obs'),
+      key (бакет '0'/'1-30'/'31-60'/'61-90', сегмент 'бакет|группа MOB' вида '0|13-24' для *_seg, месяц j после
+      дефолта, 'all' или месяц окна), value, observations. Если NCL считался с прогнозной поправкой, есть ещё строки
+      'fl_beta' (чувствительность PD к ставке ЦБ, key = 'rate_cbr'), 'fl_z_mean', 'fl_z_range', 'fl_horizon', 'fl_bounds'
       (key 'low'/'high'), 'fl_weight' и 'fl_shift' (key = имя сценария: 'base', 'negative', 'positive')
 
     ## Определения метрик
