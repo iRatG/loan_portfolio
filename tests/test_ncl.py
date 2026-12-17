@@ -560,3 +560,83 @@ def test_forward_looking_reports_factor_range():
     fl = ncl.forward_looking_settings(df, fd, p, z, scen(), ncl.ym_index("2012-01"), ncl.ym_index("2012-12"))
     zf = ncl.forward_average(z, 12).loc[ncl.ym_index("2012-01"):ncl.ym_index("2012-12")]
     assert fl["z_range"] == pytest.approx(zf.max() - zf.min())
+
+
+# ----------------------------------------------------------------------------
+# Надёжная β: стандартная ошибка Ньюи–Уэста и сжатие к априорному значению (#36)
+# ----------------------------------------------------------------------------
+
+def _wls_inputs(z_lo, z_hi, n=36, beta=0.1, noise=0.2, seed=1):
+    """Месяцы с фактом a = e·exp(β·(zf − z̄) + шум); шум сглажен, как у перекрывающихся 12-месячных окон."""
+    rng = np.random.default_rng(seed)
+    zf = np.linspace(z_lo, z_hi, n)
+    eps = np.convolve(rng.normal(0, noise, n + 11), np.ones(12) / np.sqrt(12), mode="valid")
+    e = np.full(n, 100.0)
+    a = e * np.exp(beta * (zf - zf.mean()) + eps)
+    return a, e, zf
+
+
+def test_wls_beta_exact_relation_has_zero_error():
+    zf = np.linspace(8.0, 14.0, 24)
+    e = np.full(24, 50.0)
+    a = e * np.exp(0.1 * (zf - zf.mean()))
+    beta, se, zbar = ncl.wls_beta(a, e, zf, lags=11)
+    assert beta == pytest.approx(0.1, abs=1e-9)
+    assert se == pytest.approx(0.0, abs=1e-9)
+    assert zbar == pytest.approx(zf.mean())
+
+
+def test_wls_beta_error_larger_for_narrow_factor_range():
+    """Тот же шум: при размахе фактора 0.4 п.п. ошибка β намного больше, чем при 6 п.п."""
+    _, se_wide, _ = ncl.wls_beta(*_wls_inputs(8.0, 14.0), lags=11)
+    _, se_narrow, _ = ncl.wls_beta(*_wls_inputs(8.0, 8.4), lags=11)
+    assert se_narrow > 5 * se_wide
+
+
+def test_wls_beta_hac_error_accounts_for_overlap():
+    """Остатки перекрывающихся окон автокоррелированы: ошибка с лагами больше, чем без них."""
+    a, e, zf = _wls_inputs(8.0, 14.0, n=48)
+    _, se0, _ = ncl.wls_beta(a, e, zf, lags=0)
+    _, se11, _ = ncl.wls_beta(a, e, zf, lags=11)
+    assert se11 > se0
+
+
+def test_shrink_beta():
+    assert ncl.shrink_beta(0.4, 0.0, 0.0, 0.1) == pytest.approx(0.4)
+    assert ncl.shrink_beta(0.4, 0.1, 0.0, 0.1) == pytest.approx(0.2)     # se = τ — половина пути к априорному
+    assert ncl.shrink_beta(0.4, 0.1, 0.2, 0.1) == pytest.approx(0.3)
+    assert ncl.shrink_beta(0.4, 0.3, 0.0, None) == pytest.approx(0.4)   # без априорного — β как есть
+
+
+def test_scenario_settings_beta_prior():
+    sc = ncl.load_ncl_scenarios(ncl.SCENARIOS_PATH)
+    assert sc.beta_prior_mean == 0.0 and sc.beta_prior_sd == pytest.approx(0.1)
+    assert scen().beta_prior_sd == pytest.approx(0.1)
+    with pytest.raises(Exception):
+        ScenarioSettings(scenarios=[MacroScenario(name="a", weight=1.0)], beta_prior_sd=0.0)
+
+
+def test_forward_looking_settings_shrinks_beta():
+    df = make_df(seasoning_rows())
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd, min_segment_obs=100)
+    z = pd.Series({ncl.ym_index("2012-01") + i: 8.0 + 0.5 * i for i in range(36)})
+    sc = scen()
+    fl = ncl.forward_looking_settings(df, fd, p, z, sc, ncl.ym_index("2012-01"), ncl.ym_index("2012-12"))
+    raw, _, _ = ncl.estimate_macro_sensitivity(df, fd, p, z, ncl.ym_index("2012-01"), ncl.ym_index("2012-12"))
+    assert fl["beta_raw"] == pytest.approx(raw)
+    assert fl["beta_se"] >= 0.0
+    assert fl["beta"] == pytest.approx(ncl.shrink_beta(raw, fl["beta_se"], 0.0, 0.1))
+    assert (fl["beta_prior_mean"], fl["beta_prior_sd"]) == (0.0, 0.1)
+    off = ncl.forward_looking_settings(df, fd, p, z, sc.model_copy(update={"beta_prior_sd": None}),
+                                       ncl.ym_index("2012-01"), ncl.ym_index("2012-12"))
+    assert off["beta"] == pytest.approx(raw)
+
+
+def test_dashboard_text_shows_raw_beta():
+    from credit_simulation.src.dashboard_app import forward_looking_text
+    p = ncl.RiskParameters(**{**ncl.asdict(ncl.estimate_parameters(make_df(seasoning_rows()), "2012-01", "2012-12")),
+                              "forward_looking": {**fl_dict(0.07), "beta_raw": 0.374, "beta_se": 0.206,
+                                                  "beta_prior_mean": 0.0, "beta_prior_sd": 0.1}})
+    text = forward_looking_text(p)
+    assert "β = 0.070" in text and "0.374 ± 0.206" in text and "τ = 0.1" in text

@@ -139,7 +139,11 @@ def forward_looking_text(p: ncl.RiskParameters) -> str:
     if not fl:
         return "PD через цикл (TTC), без макросценариев."
     sc = ", ".join(f"{s['name']} {s['weight']:.0%} ({s['rate_cbr_shift']:+g} п.п.)" for s in fl["scenarios"])
-    return (f"PD с прогнозной поправкой: β = {fl['beta']:.3f} на 1 п.п. ставки ЦБ, z̄ = {fl['z_mean']:.2f}; "
+    shrink = ""
+    if fl.get("beta_prior_sd") is not None and "beta_raw" in fl:
+        shrink = (f" (оценка {fl['beta_raw']:.3f} ± {fl.get('beta_se', 0.0):.3f}, сжата к "
+                  f"{fl.get('beta_prior_mean', 0.0):g} с τ = {fl['beta_prior_sd']:g})")
+    return (f"PD с прогнозной поправкой: β = {fl['beta']:.3f}{shrink} на 1 п.п. ставки ЦБ, z̄ = {fl['z_mean']:.2f}; "
             f"сценарии: {sc}.")
 
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, List, Literal, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
@@ -186,6 +186,9 @@ class ScenarioSettings(BaseModel):
     driver: Literal["rate_cbr"] = "rate_cbr"
     horizon_months: int = Field(12, ge=1, le=60)
     multiplier_bounds: Tuple[float, float] = (0.25, 4.0)
+    # Сжатие β к априорному значению (#36): β = β₀ + (β̂ − β₀)·τ² / (τ² + se²); None — без сжатия
+    beta_prior_mean: float = 0.0
+    beta_prior_sd: Optional[float] = Field(0.1, gt=0.0)
     scenarios: List[MacroScenario]
 
     @field_validator("scenarios")
