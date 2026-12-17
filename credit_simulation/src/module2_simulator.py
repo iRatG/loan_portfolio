@@ -281,9 +281,13 @@ def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> Lis
     """Модель неоплаченных взносов: бакет, DPD и дефолт следуют из денег.
 
     Взнос (проценты периода по фактическим дням + плановое тело) наступает в день платежа
-    каждого месяца начиная с MOB 1. Матрица задаёт целевой бакет; заёмщик гасит самые старые
-    взносы, пока возраст старейшего неоплаченного на конец месяца не станет не больше границы
-    целевого бакета. DPD — этот возраст, бакет — по DPD, дефолт — DPD > 90.
+    каждого месяца начиная с MOB 1. Плановое тело = A − проценты на непросроченное тело, то есть
+    график не зависит от просрочки; проценты на просроченное тело добавляются к взносу отдельно (У1).
+    Матрица задаёт целевой бакет; заёмщик гасит самые старые взносы, пока возраст старейшего
+    неоплаченного на конец месяца не станет не больше границы целевого бакета. Внутри погашения —
+    очерёдность 353-ФЗ: просроченные проценты, просроченное тело, текущие проценты, текущее тело (У2).
+    Полное досрочное погашение — только без просроченного долга (У3).
+    DPD — возраст старейшего неоплаченного взноса, бакет — по DPD, дефолт — DPD > 90.
     """
     annual = loan.rate_percent / Decimal(100)
     A = annuity_payment_decimal(loan.amount, annual / Decimal(12), loan.term)
@@ -299,7 +303,7 @@ def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> Lis
     state = "0"                      # наблюдаемый бакет прошлого месяца — строка матрицы
     forced: Optional[str] = None     # форс-мажор: не платит, пока бакет не дойдёт до этого
     months_since_default = 0
-    arrears: Deque[List] = deque()   # [дата платежа (ордината), неоплаченная сумма]
+    arrears: Deque[List] = deque()   # [дата платежа (ордината), неоплаченные проценты, неоплаченное тело]
 
     rows: List[tuple] = []
     mob = 0
@@ -334,19 +338,22 @@ def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> Lis
 
         due_ord = date(y, m, pay_day).toordinal()
         in_schedule = mob <= loan.term
-        interest = q(balance * annual * year_fraction(prev_due, due_ord))
+        yf = year_fraction(prev_due, due_ord)
+        not_due = balance - ovd_p
+        interest_current = q(not_due * annual * yf)   # на тело по графику
+        interest = interest_current + q(ovd_p * annual * yf)   # плюс на просроченное тело (У1)
         prev_due = due_ord
         if in_schedule:
             sched_payment = A
-            not_due = balance - ovd_p
-            sched_p = not_due if mob == loan.term else max(ZERO, min(not_due, A - interest))
+            sched_p = not_due if mob == loan.term else max(ZERO, min(not_due, A - interest_current))
             scenario = "base"
         else:
             sched_payment = sched_p = ZERO
             scenario = "post_maturity"
 
-        # 1. Полное досрочное погашение
-        if rng.random() < noise.full_early_repay_prob:
+        # 1. Полное досрочное погашение — только без просроченного долга (У3)
+        no_debt_at_start = ovd_p == 0 and ovd_i == 0
+        if no_debt_at_start and rng.random() < noise.full_early_repay_prob:
             paid_i = ovd_i + interest
             paid_p = balance
             rows.append(_row(loan, ctx, period, mob, "0", 0, ZERO, ZERO, interest, ZERO, sched_payment,
@@ -354,7 +361,6 @@ def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> Lis
             break
 
         # 2. Целевой бакет: форс-мажор или матрица
-        no_debt_at_start = ovd_p == 0 and ovd_i == 0
         jump_p = noise.jump_to_delinquency_prob * (noise.shock_multiplier if drv.rate_cbr >= 12.0 else 1.0)
         if forced is not None:
             intent, scenario = "90+", "jump"
@@ -372,18 +378,17 @@ def _simulate_installments(loan: LoanInput, ctx: SimContext, rng: Random) -> Lis
         # 3. Взнос наступает; оплата самых старых взносов до целевого возраста
         ovd_i += interest
         ovd_p += sched_p
-        _arrears_add(arrears, due_ord, interest + sched_p)
+        if interest + sched_p > 0:
+            arrears.append([due_ord, interest, sched_p])
         max_age = TARGET_MAX_AGE[intent]
         if tech_visible or max_age is None:
-            pay = ZERO
+            n_pay = 0
         else:
-            pay = sum((amt for d, amt in arrears if end_ord - d > max_age), ZERO)
-        paid_i = min(pay, ovd_i)
-        paid_p = pay - paid_i
+            n_pay = sum(1 for inst in arrears if end_ord - inst[0] > max_age)
+        paid_i, paid_p = _pay_installments_353(arrears, n_pay, due_ord)
         ovd_i -= paid_i
         ovd_p -= paid_p
         balance -= paid_p
-        _arrears_pay(arrears, pay)
 
         # 4. Частичное досрочное погашение
         if (intent == "0" and not tech_delay and in_schedule and scenario == "base"
@@ -623,6 +628,19 @@ def _simulate_policy(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tupl
         mob += 1
 
     return rows
+
+
+def _pay_installments_353(arrears: Deque[List], n: int, current_due: int) -> Tuple[Decimal, Decimal]:
+    """Погасить n старейших взносов [дата, проценты, тело] в очерёдности 353-ФЗ (ст. 5 ч. 20).
+
+    Сначала просроченные проценты, затем просроченное тело (взносы с датой раньше текущей),
+    затем текущие проценты и текущее тело. Погашаемые взносы — целиком, поэтому порядок
+    внутри них влияет только на разбивку платежа. Возвращает (проценты, тело).
+    """
+    paid = [arrears.popleft() for _ in range(min(n, len(arrears)))]
+    paid_i = sum((inst[1] for inst in paid), ZERO)
+    paid_p = sum((inst[2] for inst in paid), ZERO)
+    return paid_i, paid_p
 
 
 def _arrears_add(arrears: Deque[List], month_start_ord: int, amount: Decimal) -> None:
