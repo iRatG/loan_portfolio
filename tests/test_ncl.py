@@ -65,13 +65,28 @@ def test_recovery_curve_and_lgd():
         rows.append(row(loan, "2012-02", 2, bucket="90+", status="default", days=120, bal=1000.0, rec=r1))
         rows.append(row(loan, "2012-03", 3, bucket="90+", status="written_off", days=150, bal=0.0,
                         rec=100.0, wo_p=1000.0 - r1 - 100.0))
-    # открытый дефолт — в кривую не входит
+    # открытый дефолт входит в месяцы, которые уже видны (аудит У8: оценка «развитием»)
     rows.append(row(3, "2012-01", 1, bucket="90+", status="default", days=90))
-    rows.append(row(3, "2012-02", 2, bucket="90+", status="default", days=120, rec=900.0))
+    rows.append(row(3, "2012-02", 2, bucket="90+", status="default", days=120, rec=400.0))
+    rows.append(row(3, "2012-03", 3, bucket="90+", status="default", days=150))
+    # дефолт последнего месяца данных: ни один месяц взыскания не виден — в оценку не входит
+    rows.append(row(4, "2012-03", 1, bucket="90+", status="default", days=90))
     p = ncl.estimate_parameters(make_df(rows), "2012-01", "2012-12")
-    assert p.defaults_for_lgd == 2
-    assert p.recovery_curve == pytest.approx([0.2, 0.1])
-    assert p.lgd == pytest.approx(0.7)
+    assert p.defaults_for_lgd == 3
+    assert p.recovery_curve == pytest.approx([0.8 / 3, 0.2 / 3])
+    assert p.lgd == pytest.approx(2 / 3)
+
+
+def test_recovery_curve_month_not_yet_seen_is_not_counted():
+    rows = []
+    # дефолт 2012-01 виден 2 месяца, дефолт 2012-02 — только 1: в R(2) знаменатель — 1 дефолт
+    rows += [row(1, "2012-01", 1, bucket="90+", status="default", days=90, bal=1000.0),
+             row(1, "2012-02", 2, bucket="90+", status="default", days=120, rec=100.0),
+             row(1, "2012-03", 3, bucket="90+", status="default", days=150, rec=50.0)]
+    rows += [row(2, "2012-02", 1, bucket="90+", status="default", days=90, bal=1000.0),
+             row(2, "2012-03", 2, bucket="90+", status="default", days=120, rec=300.0)]
+    p = ncl.estimate_parameters(make_df(rows), "2012-01", "2012-12")
+    assert p.recovery_curve == pytest.approx([0.2, 0.05])
 
 
 def params(pd12=0.05, pdl=0.2, curve=(0.25, 0.15)):
@@ -836,3 +851,114 @@ def test_dashboard_shows_lgd_by_year_and_ead_factor():
     rows = {r["bucket"]: r for r in param_rows(p)}
     assert rows["0"]["f12"] == pytest.approx(round(15_000 / 19_000, 3))
     assert rows["61-90"]["fl"] == 1.0
+
+
+# ----------------------------------------------------------------------------
+# Аудит У8: LGD по недавним дефолтам (point-in-time) в прогнозном ECL
+# ----------------------------------------------------------------------------
+
+def pit_rows():
+    """Дефолты 2010 года взыскивают 50% EAD в 1-м месяце, дефолты 2012 года — 20%; EAD 1000."""
+    rows = []
+    loan = 0
+    for ym, share in (("2010-03", 0.5), ("2010-04", 0.5), ("2012-02", 0.2), ("2012-03", 0.2)):
+        loan += 1
+        y, m = map(int, ym.split("-"))
+        nxt = f"{y}-{m + 1:02d}"
+        rows.append(row(loan, ym, 5, bucket="90+", status="default", days=95, bal=1000.0))
+        rows.append(row(loan, nxt, 6, bucket="90+", status="written_off", days=125, bal=0.0, rec=1000.0 * share,
+                        wo_p=1000.0 * (1 - share)))
+    # живой кредит до конца 2013 года — строки Stage 1 для ECL и горизонт backtest
+    for i, ym in enumerate(months(2010, 1, 48), start=1):
+        rows.append(row(99, ym, i, bal=10_000.0))
+    return make_df(rows)
+
+
+def test_recent_recovery_curve_known_at_month():
+    df = pit_rows()
+    fd = ncl.first_defaults(df)
+    ttc = ncl.estimate_parameters(df, "2010-01", "2012-12", fd).recovery_curve
+    assert ttc == pytest.approx([0.35])
+    t = ncl.ym_index
+    curves = ncl.recent_recovery_curves(df, fd, np.array([t("2012-03"), t("2012-04"), t("2012-06")]), 12, ttc,
+                                        min_obs=1)
+    # на 2012-03 виден только 1-й месяц дефолта 2012-02 (дефолт 2012-03 ещё нет)
+    assert curves[0] == pytest.approx([0.2])
+    assert curves[1] == pytest.approx([0.2])
+    assert curves[2] == pytest.approx([0.2])
+    # недавних дефолтов меньше порога — расширяющееся окно (все дефолты, известные на месяц)
+    wide = ncl.recent_recovery_curves(df, fd, np.array([t("2012-06")]), 12, ttc, min_obs=3)
+    assert wide[0] == pytest.approx([0.35])
+    # на 2011-06 недавних дефолтов нет, известны дефолты 2010 года
+    early = ncl.recent_recovery_curves(df, fd, np.array([t("2011-06")]), 12, ttc, min_obs=1)
+    assert early[0] == pytest.approx([0.5])
+    # до первого известного взыскания — кривая TTC
+    first = ncl.recent_recovery_curves(df, fd, np.array([t("2010-02")]), 12, ttc, min_obs=1)
+    assert first[0] == pytest.approx([0.35])
+
+
+def test_forward_looking_ecl_uses_recent_lgd():
+    df = pit_rows()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2010-01", "2012-12", fd)
+    p.pd12 = {b: 0.05 for b in ncl.PERFORMING_BUCKETS}  # живой кредит не дефолтит — PD задаём явно
+    macro = pd.Series(10.0, index=range(ncl.ym_index("2009-01"), ncl.ym_index("2014-01")))
+    p.forward_looking = {**fl_dict(0.0), "lgd_recent_months": 12, "lgd_min_obs": 1}
+    e = ncl.compute_ecl(df, p, fd, macro=macro)
+    r = df.reset_index(drop=True)
+    live = (r["loan_id"] == 99).to_numpy()
+    mi = r["mi"].to_numpy()
+    i_2012 = int(np.flatnonzero(live & (mi == ncl.ym_index("2012-06")))[0])
+    i_2011 = int(np.flatnonzero(live & (mi == ncl.ym_index("2011-06")))[0])
+    pd12 = 0.05
+    assert e["ecl"].iloc[i_2012] == pytest.approx(pd12 * 0.8 * 10_000 * p.ead_factor12["0"])
+    assert e["ecl"].iloc[i_2011] == pytest.approx(pd12 * 0.5 * 10_000 * p.ead_factor12["0"])
+    # без lgd_recent_months — LGD окна (TTC)
+    p.forward_looking = fl_dict(0.0)
+    e0 = ncl.compute_ecl(df, p, fd, macro=macro)
+    assert e0["ecl"].iloc[i_2012] == pytest.approx(pd12 * 0.65 * 10_000 * p.ead_factor12["0"])
+    # с дисконтированием при нулевой ставке — то же, что без него
+    p.forward_looking = {**fl_dict(0.0), "lgd_recent_months": 12, "lgd_min_obs": 1}
+    z = ncl.compute_ecl(df, p, fd, pd.Series(0.0, index=df["loan_id"].unique()), macro=macro)
+    assert z["ecl"].tolist() == pytest.approx(e["ecl"].tolist())
+
+
+def test_scenario_settings_lgd_recent_months():
+    from credit_simulation.src.utils.settings import load_ncl_scenarios
+    sc = load_ncl_scenarios(ncl.SCENARIOS_PATH)
+    assert sc.lgd_recent_months == 24
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        ScenarioSettings(**{**scen().model_dump(), "lgd_recent_months": 0})
+    assert ScenarioSettings(**{**scen().model_dump(), "lgd_recent_months": None}).lgd_recent_months is None
+
+
+def test_forward_looking_settings_store_lgd_recent(tmp_path):
+    from sqlalchemy import create_engine
+    df = pit_rows()
+    macro = pd.Series(10.0, index=range(ncl.ym_index("2009-01"), ncl.ym_index("2014-01")))
+    sc = scen().model_copy(update={"lgd_recent_months": 12})
+    res = ncl.run_ncl(df, "2010-01", "2012-12", scenarios=sc, macro=macro)
+    fl = res["parameters"].forward_looking
+    assert fl["lgd_recent_months"] == 12
+    engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ncl.save_results(engine, res)
+    assert ncl.load_results(engine)["parameters"] == res["parameters"]
+
+
+def test_backtest_reports_recent_lgd():
+    df = pit_rows()
+    macro = pd.Series(10.0, index=range(ncl.ym_index("2009-01"), ncl.ym_index("2014-01")))
+    sc = scen().model_copy(update={"lgd_recent_months": 12})
+    bt = ncl.backtest(df, "2010-01", "2012-12", "2012-06", sc, macro).set_index("bucket")
+    assert "lgd_fl" in bt.columns
+    assert 0.0 <= bt.loc["всего", "lgd_fl"] <= 1.0
+
+
+def test_dashboard_text_mentions_recent_lgd():
+    from credit_simulation.src.dashboard_app import forward_looking_text
+    p = params()
+    p.forward_looking = {**fl_dict(0.1), "lgd_recent_months": 24}
+    assert "последних 24 мес." in forward_looking_text(p)
+    p.forward_looking = fl_dict(0.1)
+    assert "TTC" in forward_looking_text(p)

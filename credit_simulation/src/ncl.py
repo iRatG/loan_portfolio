@@ -26,6 +26,7 @@ from credit_simulation.src.utils.settings import ScenarioSettings, load_ncl_scen
 PERFORMING_BUCKETS = ["0", "1-30", "31-60", "61-90"]
 MOB_BANDS = ("0-6", "7-12", "13-24", "25+")
 MIN_SEGMENT_OBS = 500  # меньше наблюдений в сегменте бакет × MOB — берётся PD бакета
+MIN_LGD_OBS = 30  # меньше дефолтов, у которых виден месяц j, — R(j) по более широкому окну (аудит У8)
 MIN_EAD_SEGMENT_OBS = 100  # меньше дефолтных строк в сегменте — коэффициент EAD бакета (аудит У5)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS_PATH = PROJECT_ROOT / "credit_simulation" / "config" / "ncl_scenarios.json"
@@ -248,21 +249,71 @@ def row_ead_factor(df: pd.DataFrame, params: RiskParameters) -> Tuple[pd.Series,
     return out[0], out[1]
 
 
+def recovery_share_matrix(df: pd.DataFrame, fd: pd.DataFrame, loans: pd.Index,
+                          width: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Доли EAD, взысканные в месяцы j = 1 … W после первого дефолта, по кредитам ``loans`` (EAD > 0).
+
+    Возвращает (S: дефолты × W, месяц дефолта). Месяц без строки (кредит закрыт) — доля 0.
+    """
+    f = fd.reindex(loans)
+    f = f[f["ead"] > 0]
+    if f.empty:
+        return np.zeros((0, int(width or 0))), np.zeros(0, dtype=int)
+    rows = df[df["loan_id"].isin(f.index)]
+    j = (rows["MOB"] - rows["loan_id"].map(f["default_mob"])).to_numpy(dtype=int)
+    share = (rows["recovery_amount"] / rows["loan_id"].map(f["ead"])).to_numpy()
+    keep = j >= 1
+    w = int(j[keep].max()) if width is None and keep.any() else int(width or 0)
+    keep &= j <= w
+    pos = pd.Index(f.index).get_indexer(rows["loan_id"].to_numpy()[keep])
+    mat = np.zeros((len(f), w))
+    np.add.at(mat, (pos, j[keep] - 1), share[keep])
+    return mat, f["default_mi"].to_numpy(dtype=int)
+
+
+def development_curve(mat: np.ndarray, dmi: np.ndarray, obs_end: int, mask: np.ndarray,
+                      min_obs: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+    """R(j) «развитием»: средняя доля месяца j по дефолтам ``mask``, у которых месяц j виден к ``obs_end``.
+
+    Возвращает (R, число дефолтов по j); если таких дефолтов меньше ``min_obs`` — R(j) = NaN.
+    """
+    w = mat.shape[1]
+    seen = mask[:, None] & (dmi[:, None] + np.arange(1, w + 1)[None, :] <= obs_end)
+    n = seen.sum(axis=0)
+    total = np.where(seen, mat, 0.0).sum(axis=0)
+    return np.where(n >= max(min_obs, 1), total / np.maximum(n, 1), np.nan), n
+
+
 def estimate_recovery(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int) -> tuple:
-    """Кривая R(j) по дефолтам окна с завершённым взысканием."""
-    last_status = df.groupby("loan_id", sort=False)["status"].last()
-    in_window = fd[fd["default_mi"].between(start_mi, end_mi) & (fd["ead"] > 0)]
-    closed = in_window[last_status.reindex(in_window.index).isin(["written_off", "repaid"])]
-    if closed.empty:
+    """Кривая R(j) по дефолтам окна «развитием»: в R(j) входят все дефолты, у которых виден месяц j
+    (аудит У8: не только с завершённым взысканием, иначе оценка по усечённым данным смещена)."""
+    loans = fd.index[fd["default_mi"].between(start_mi, end_mi)]
+    mat, dmi = recovery_share_matrix(df, fd, loans)
+    if mat.shape[1] == 0:
         return [], 1.0, 0
-    rows = df[df["loan_id"].isin(closed.index)]
-    j = rows["MOB"] - rows["loan_id"].map(closed["default_mob"])
-    rows = rows.assign(j=j, share=rows["recovery_amount"] / rows["loan_id"].map(closed["ead"]))
-    rows = rows[rows["j"] >= 1]
-    curve_sum = rows.groupby("j")["share"].sum()
-    w = int(curve_sum.index.max())
-    curve = [float(curve_sum.get(k, 0.0)) / len(closed) for k in range(1, w + 1)]
-    return curve, float(1.0 - sum(curve)), int(len(closed))
+    curve, _ = development_curve(mat, dmi, int(df["mi"].max()), np.ones(len(dmi), dtype=bool))
+    curve = np.nan_to_num(curve)
+    ndef = int((dmi + 1 <= int(df["mi"].max())).sum())
+    return [float(x) for x in curve], float(1.0 - curve.sum()), ndef
+
+
+def recent_recovery_curves(df: pd.DataFrame, fd: pd.DataFrame, months: np.ndarray, window: int,
+                           fallback: List[float], min_obs: int = MIN_LGD_OBS) -> np.ndarray:
+    """Кривая взыскания на каждый месяц t по данным, известным на t (аудит У8), форма (месяцы × W).
+
+    R_t(j) — по дефолтам последних ``window`` месяцев (t − window, t], у которых месяц j виден к t;
+    если таких меньше ``min_obs`` — по всем дефолтам до t; если и их меньше — R(j) из ``fallback`` (TTC).
+    """
+    w = len(fallback)
+    out = np.tile(np.asarray(fallback, dtype=float), (len(months), 1)) if w else np.zeros((len(months), 0))
+    if w == 0:
+        return out
+    mat, dmi = recovery_share_matrix(df, fd, fd.index, width=w)
+    for i, t in enumerate(np.asarray(months, dtype=int)):
+        recent, _ = development_curve(mat, dmi, t, (dmi > t - window) & (dmi <= t), min_obs)
+        wide, _ = development_curve(mat, dmi, t, dmi <= t, min_obs)
+        out[i] = np.where(np.isnan(recent), np.where(np.isnan(wide), out[i], wide), recent)
+    return out
 
 
 def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.DataFrame] = None,
@@ -382,6 +433,8 @@ def forward_looking_settings(df: pd.DataFrame, fd: pd.DataFrame, pd12: Any, z: p
             "beta_prior_mean": float(sc.beta_prior_mean),
             "beta_prior_sd": None if sc.beta_prior_sd is None else float(sc.beta_prior_sd),
             "months": n, "multiplier_bounds": [float(b) for b in sc.multiplier_bounds],
+            # LGD по дефолтам последних N месяцев на месяц строки (аудит У8); None — LGD окна
+            "lgd_recent_months": sc.lgd_recent_months,
             "scenarios": [s.model_dump() for s in sc.scenarios]}
 
 
@@ -430,14 +483,22 @@ def weighted_multiplier(z_now: float, fl: Dict[str, Any]) -> float:
 # ECL и агрегаты
 # ----------------------------------------------------------------------------
 
-def discounted_tail(curve: List[float], k: np.ndarray, r: np.ndarray) -> np.ndarray:
-    """Σ_{j>k} R(j) × (1+r)^−(j−k) для каждой пары (k, r)."""
-    rc = np.asarray(curve, dtype=float)
-    if rc.size == 0 or k.size == 0:
-        return np.zeros(k.size)
-    j = np.arange(1, rc.size + 1)[None, :]
+def discounted_tail_rows(curves: np.ndarray, cidx: np.ndarray, k: np.ndarray, r: np.ndarray,
+                         chunk: int = 200_000) -> np.ndarray:
+    """Σ_{j>k} R_c(j) × (1+r)^−(j−k) для строк с кривой ``curves[cidx]``; считается кусками по памяти."""
+    out = np.zeros(len(k))
+    if curves.shape[1] == 0:
+        return out
+    for a in range(0, len(k), chunk):
+        b = min(a + chunk, len(k))
+        out[a:b] = _discounted_tail_block(curves[cidx[a:b]], k[a:b], r[a:b])
+    return out
+
+
+def _discounted_tail_block(rc: np.ndarray, k: np.ndarray, r: np.ndarray) -> np.ndarray:
+    j = np.arange(1, rc.shape[1] + 1)[None, :]
     lag = j - k[:, None]
-    w = np.where(lag > 0, rc[None, :] * (1.0 + r[:, None]) ** (-np.maximum(lag, 0)), 0.0)
+    w = np.where(lag > 0, rc * (1.0 + r[:, None]) ** (-np.maximum(lag, 0)), 0.0)
     return w.sum(axis=1)
 
 
@@ -469,23 +530,31 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
     f12, flife = row_ead_factor(df, params)
     ead_at_default = np.where(stage == 1, ead * f12, ead * flife)  # EAD на дату дефолта (аудит У5)
 
-    if monthly_rate is None:
-        ecl = np.where(stage == 1, pd12, pdl) * params.lgd * ead_at_default
-        tail = params.recovery_tail
-        ecl_s3 = np.maximum(0.0, ead - ead_def * tail[np.minimum(k, len(tail) - 1)])
+    # Кривая взыскания строки: TTC или, в прогнозном режиме, по недавним дефолтам на месяц строки (аудит У8)
+    if fl and fl.get("lgd_recent_months"):
+        months = np.unique(df["mi"].to_numpy(dtype=int))
+        curves = recent_recovery_curves(df, fd, months, int(fl["lgd_recent_months"]), params.recovery_curve,
+                                        int(fl.get("lgd_min_obs", MIN_LGD_OBS)))
+        cidx = np.searchsorted(months, df["mi"].to_numpy(dtype=int))
     else:
-        rate = df["loan_id"].map(monthly_rate).fillna(0.0)
-        loans = monthly_rate.index.to_numpy()
-        lgd_loan = pd.Series(1.0 - discounted_tail(params.recovery_curve, np.zeros(len(loans), dtype=int),
-                                                   monthly_rate.to_numpy(dtype=float)), index=loans)
-        lgd_disc = df["loan_id"].map(lgd_loan).fillna(params.lgd)
+        curves = np.asarray(params.recovery_curve, dtype=float)[None, :]
+        cidx = np.zeros(len(df), dtype=int)
+
+    if monthly_rate is None:
+        tails = np.concatenate([np.cumsum(curves[:, ::-1], axis=1)[:, ::-1], np.zeros((len(curves), 1))], axis=1)
+        lgd_row = 1.0 - tails[cidx, 0] if curves.shape[1] else np.full(len(df), params.lgd)
+        ecl = np.where(stage == 1, pd12, pdl) * lgd_row * ead_at_default
+        ecl_s3 = np.maximum(0.0, ead - ead_def * tails[cidx, np.minimum(k, tails.shape[1] - 1)])
+    else:
+        rate = df["loan_id"].map(monthly_rate).fillna(0.0).to_numpy(dtype=float)
+        lgd_disc = 1.0 - discounted_tail_rows(curves, cidx, np.zeros(len(df), dtype=int), rate)
         tau = np.where(stage == 1, df["DPD_bucket"].map(params.ttd12).fillna(0.0),
                        df["DPD_bucket"].map(params.ttd_lifetime).fillna(0.0))
         pd_row = np.where(stage == 1, pd12, pdl)
         ecl = pd_row * lgd_disc * ead_at_default * (1.0 + rate) ** (-tau)
         ecl_s3 = np.zeros(len(df))
         m3 = stage == 3
-        tail3 = discounted_tail(params.recovery_curve, k[m3], rate.to_numpy(dtype=float)[m3])
+        tail3 = discounted_tail_rows(curves, cidx[m3], k[m3], rate[m3])
         ecl_s3[m3] = np.maximum(0.0, ead.to_numpy()[m3] - ead_def.to_numpy()[m3] * tail3)
     ecl = np.where(stage == 3, ecl_s3, ecl)
 
@@ -603,12 +672,17 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     pd12 = row_pd(snap, oos)[0]
     pd12_fl = pd.Series(np.nan, index=snap.index)
     fl: Dict[str, Any] = {}
+    lgd_fl = np.nan
     if scenarios is not None:
         macro = load_macro_series(scenarios.driver) if macro is None else macro
         fl = forward_looking_settings(known, first_defaults(known), oos, macro[macro.index <= t], scenarios,
                                       ym_index(start), t - 12)
         z_t = float(macro.get(t, fl["z_mean"]))
         pd12_fl = pd12 * weighted_multiplier(z_t, fl)  # PD12 ≪ 1, ограничение min(1, ·) не срабатывает
+        if fl.get("lgd_recent_months"):
+            rc = recent_recovery_curves(known, first_defaults(known), np.array([t]), int(fl["lgd_recent_months"]),
+                                        oos.recovery_curve)
+            lgd_fl = float(1.0 - rc[0].sum())
     ead_t = snap["balance_principal"] + snap["overdue_interest"]
     f12 = row_ead_factor(snap, oos)[0]
     rr = closed_recovery_rates(df, fd_full, fd_full.index[fd_full["default_mi"].between(t + 1, t + 12)])
@@ -643,6 +717,7 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     g["ead_factor12"] = g["f12_ead"] / g["ead_t"].where(g["ead_t"] > 0)
     g["lgd_out_of_sample"] = oos.lgd
     g["lgd_in_sample"] = full.lgd
+    g["lgd_fl"] = lgd_fl
     g["lgd_actual"] = float(1.0 - rr.mean()) if len(rr) else np.nan
     g["lgd_actual_defaults"] = int(len(rr))
     g = g.reset_index()
@@ -651,7 +726,7 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str,
     return g[["asof", "bucket", "loans", "pd12_out_of_sample", "pd12_in_sample", "predicted_defaults",
               "actual_defaults", "actual_default_rate", "actual_to_predicted", "predicted_default_ead",
               "actual_default_ead", "actual_to_predicted_ead", "ead_factor12", "lgd_out_of_sample", "lgd_in_sample",
-              "lgd_actual", "lgd_actual_defaults", "pd_window",
+              "lgd_fl", "lgd_actual", "lgd_actual_defaults", "pd_window",
               "predicted_defaults_fl", "actual_to_predicted_fl", "fl_beta", "fl_beta_raw", "fl_beta_se", "fl_z_range",
               "fl_z_min", "fl_z_max", "fl_multiplier"]]
 
@@ -693,6 +768,8 @@ def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
             rows += [("fl_z_bounds", "low", fl["z_min"], None), ("fl_z_bounds", "high", fl["z_max"], None)]
         if fl.get("beta_prior_sd") is not None:
             rows.append(("fl_beta_prior", "sd", fl["beta_prior_sd"], None))
+        if fl.get("lgd_recent_months"):
+            rows.append(("fl_lgd_recent", "months", float(fl["lgd_recent_months"]), None))
         for sc in fl["scenarios"]:
             rows += [("fl_weight", sc["name"], sc["weight"], None), ("fl_shift", sc["name"], sc["rate_cbr_shift"], None)]
     return pd.DataFrame(rows, columns=["parameter", "key", "value", "observations"])
@@ -723,6 +800,9 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
               "beta_prior_sd": float(prior.at["sd", "value"]) if "sd" in prior.index else None,
               "z_min": float(zb.at["low", "value"]) if "low" in zb.index else None,
               "z_max": float(zb.at["high", "value"]) if "high" in zb.index else None,
+              # нет строки (база до аудита У8) — LGD окна
+              "lgd_recent_months": (int(by_key("fl_lgd_recent").at["months", "value"])
+                                    if "months" in by_key("fl_lgd_recent").index else None),
               "multiplier_bounds": [float(bounds.at["low", "value"]), float(bounds.at["high", "value"])],
               "scenarios": [{"name": str(n), "weight": float(weights.at[n, "value"]),
                              "rate_cbr_shift": float(shifts.at[n, "value"])} for n in weights.index]}
@@ -863,7 +943,8 @@ def run_backtest_cli(df: pd.DataFrame, args: argparse.Namespace,
               f"± {bt['fl_beta_se'].iloc[0]:.4f}; размах фактора {bt['fl_z_range'].iloc[0]:.2f} п.п.{clip_note({'z_min': bt['fl_z_min'].iloc[0], 'z_max': bt['fl_z_max'].iloc[0]})}), множитель PD12 на дату {bt['fl_multiplier'].iloc[0]:.3f}")
     print(f"Backtest на {args.backtest}: PD по окну {bt['pd_window'].iloc[0]}, "
           f"LGD вне выборки {bt['lgd_out_of_sample'].iloc[0]:.1%} (на всём окне {bt['lgd_in_sample'].iloc[0]:.1%}; "
-          f"факт по дефолтам горизонта {bt['lgd_actual'].iloc[0]:.1%} из {int(bt['lgd_actual_defaults'].iloc[0])})")
+          f"факт по дефолтам горизонта {bt['lgd_actual'].iloc[0]:.1%} из {int(bt['lgd_actual_defaults'].iloc[0])}"
+          + (f"; по недавним дефолтам {bt['lgd_fl'].iloc[0]:.1%}" if pd.notna(bt['lgd_fl'].iloc[0]) else "") + ")")
     print(bt[cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
     print("Сохранено в", out / "ncl_backtest.csv")
 

@@ -203,6 +203,8 @@ class ScenarioSettings(BaseModel):
     beta_prior_sd: Optional[float] = Field(0.1, gt=0.0)
     # Без экстраполяции (аудит С5): z_T + Δ_s ограничивается диапазоном среднего фактора вперёд на окне оценки β
     clip_to_estimation_range: bool = True
+    # LGD по дефолтам последних N месяцев на месяц строки, по данным на этот месяц (аудит У8); None — LGD окна
+    lgd_recent_months: Optional[int] = Field(24, ge=6, le=120)
     scenarios: List[MacroScenario]
 
     @field_validator("scenarios")

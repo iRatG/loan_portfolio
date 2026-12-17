@@ -91,7 +91,8 @@ class CreditSimulationAgent:
       дефолта, 'all' или месяц окна), value, observations. Если NCL считался с прогнозной поправкой, есть ещё строки
       'fl_beta' (чувствительность PD к ставке ЦБ после сжатия, key = 'rate_cbr'), 'fl_beta_raw' (оценка до сжатия),
       'fl_beta_se' (её стандартная ошибка), 'fl_beta_prior' (key 'mean'/'sd'), 'fl_z_mean', 'fl_z_range', 'fl_z_bounds' (key 'low'/'high': диапазон ставки окна оценки, за который поправка не экстраполируется), 'fl_horizon', 'fl_bounds'
-      (key 'low'/'high'), 'fl_weight' и 'fl_shift' (key = имя сценария: 'base', 'negative', 'positive')
+      (key 'low'/'high'), 'fl_lgd_recent' (key 'months': LGD по дефолтам последних N месяцев в прогнозном режиме),
+      'fl_weight' и 'fl_shift' (key = имя сценария: 'base', 'negative', 'positive')
 
     ## Определения метрик
     - Дефолт: первое попадание кредита в '90+'; дальше статус 'default' до погашения или списания.
