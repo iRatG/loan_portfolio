@@ -68,12 +68,12 @@ def apply_scenario(ctx: m2.SimContext, sc: Scenario) -> m2.SimContext:
         return replace(ctx, crisis_multiplier=float(sc.value))
     if sc.parameter == "recovery_scale":
         curve = [min(1.0, x * sc.value) for x in ctx.recovery.monthly_recovery_curve]
-        return replace(ctx, recovery=ctx.recovery.copy(update={"monthly_recovery_curve": curve}))
+        return replace(ctx, recovery=ctx.recovery.model_copy(update={"monthly_recovery_curve": curve}))
     if sc.parameter == "write_off_months":
         n = int(sc.value)
         curve = list(ctx.recovery.monthly_recovery_curve[:n])
         curve += [0.0] * (n - len(curve))   # после конца кривой взысканий нет
-        return replace(ctx, recovery=ctx.recovery.copy(
+        return replace(ctx, recovery=ctx.recovery.model_copy(
             update={"write_off_after_months": n, "monthly_recovery_curve": curve}))
     if sc.parameter == "rate_cbr_shift":
         drivers = {k: replace(d, rate_cbr=d.rate_cbr + sc.value) for k, d in ctx.drivers.items()}

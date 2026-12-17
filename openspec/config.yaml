@@ -11,7 +11,7 @@ context: |
   - Дашборд Dash (порт 8050), лендинг (8000), AI-агент на LangChain + Streamlit (8501).
 
   Стек: Python 3.11, pandas, SQLAlchemy 2, SQLite (credit_sim.db в корне), Dash/Plotly,
-  Streamlit, LangChain 0.1, Pydantic v1, pytest. Денежные расчёты модуля 2 — Decimal.
+  Streamlit, LangChain 0.1, Pydantic v2 (pydantic-settings), pytest. Денежные расчёты модуля 2 — Decimal.
   Конфиг: credit_simulation/config/config.toml; справочники — JSON там же; DDL — sql/.
 
   Домен: DPD-бакеты "0", "1-30", "31-60", "61-90", "90+"; MOB; intent-бакет (намерение

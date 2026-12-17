@@ -209,7 +209,7 @@ ai_agent/          AI-агент
 landing/           лендинг
 tests/             pytest
 openspec/          спеки и изменения
-docs/              ТЗ (исторические), ADR, стресс-тест, картинки
+docs/              ТЗ (исторические), ADR, стресс-тест, состояние работ, картинки
 ```
 
 ## Тесты
@@ -222,7 +222,7 @@ pytest          # ~75 тестов, < 30 с
 
 ## Разработка
 
-Изменения поведения проходят через OpenSpec: proposal → спека-дельта → реализация → архив. Процесс описан в [CONTRIBUTING.md](CONTRIBUTING.md), инструкции для AI-агентов — в [AGENTS.md](AGENTS.md). Задачи — в GitHub Issues.
+Изменения поведения проходят через OpenSpec: proposal → спека-дельта → реализация → архив. Процесс описан в [CONTRIBUTING.md](CONTRIBUTING.md), инструкции для AI-агентов — в [AGENTS.md](AGENTS.md). Задачи — в GitHub Issues. Текущее состояние работ, порядок слияния PR и открытые решения — [docs/status.md](docs/status.md).
 
 ## Безопасность
 

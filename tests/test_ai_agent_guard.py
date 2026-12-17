@@ -112,3 +112,41 @@ def test_db_context_examples_run_and_use_lowercase_status(sim_db):
         assert is_read_only_sql(sql)
         assert not query(sim_db, sql).empty, sql
     assert "'Active'" not in ctx and "'Default'" not in ctx
+
+
+# ----------------------------------------------------------------------------
+# Настройки агента (pydantic-settings): спека ai-sql-agent, «Конфигурация»
+# ----------------------------------------------------------------------------
+
+def test_agent_config_reads_env_file(tmp_path, monkeypatch):
+    import config as agent_config
+    import pydantic
+
+    db = tmp_path / "x.db"
+    db.write_bytes(b"")
+    env = tmp_path / ".env"
+    env.write_text(f"OPENAI_API_KEY=test-key\nOPENAI_MODEL=gpt-test\nOPENAI_TEMPERATURE=0.5\n"
+                   f"DB_PATH={db}\nLOG_LEVEL=DEBUG\n", encoding="utf-8")
+    for var in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_TEMPERATURE", "DB_PATH", "LOG_LEVEL", "LLM_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
+    # как load_config: значения .env попадают в окружение (через monkeypatch — чтобы вернуть его после теста)
+    import dotenv
+    for k, v in dotenv.dotenv_values(env).items():
+        monkeypatch.setenv(k, v)
+
+    cfg = agent_config.AgentConfig()
+    assert cfg.openai_model == "gpt-test"
+    assert cfg.openai_temperature == 0.5
+    assert cfg.db_path == str(db.resolve())
+    assert cfg.log_level == "DEBUG"
+    assert cfg.get_api_key() == "test-key"
+
+    monkeypatch.setenv("OPENAI_TEMPERATURE", "3.0")
+    with pytest.raises(pydantic.ValidationError, match="openai_temperature"):
+        agent_config.AgentConfig()
+
+
+def test_streamlit_app_imports():
+    """Зависимости Streamlit совместимы с закреплённым NumPy (pyarrow без пина ломал импорт)."""
+    import pyarrow  # noqa: F401
+    import streamlit  # noqa: F401

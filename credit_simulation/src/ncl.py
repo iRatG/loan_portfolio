@@ -211,7 +211,7 @@ def forward_looking_settings(df: pd.DataFrame, fd: pd.DataFrame, pd12: Dict[str,
     beta, zbar, n = estimate_macro_sensitivity(df, fd, pd12, z, start_mi, end_mi, sc.horizon_months)
     return {"driver": sc.driver, "horizon_months": sc.horizon_months, "beta": beta, "z_mean": zbar,
             "months": n, "multiplier_bounds": [float(b) for b in sc.multiplier_bounds],
-            "scenarios": [s.dict() for s in sc.scenarios]}
+            "scenarios": [s.model_dump() for s in sc.scenarios]}
 
 
 def scenario_multipliers(z_now: np.ndarray, fl: Dict[str, Any]) -> np.ndarray:
