@@ -2,7 +2,7 @@
 -- python -m credit_simulation.src.ncl. Доли и ставки — доли единицы.
 CREATE TABLE IF NOT EXISTS ncl_monthly (
     period_month TEXT PRIMARY KEY,   -- первое число месяца, YYYY-MM-01
-    gross NUMERIC,                   -- валовый портфель: сумма balance_principal
+    gross NUMERIC,                   -- валовый портфель: сумма balance_principal + overdue_interest
     reserve NUMERIC,                 -- резерв ECL на конец месяца
     write_offs NUMERIC,              -- списания (тело + проценты)
     recoveries NUMERIC,              -- взыскания
@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS ncl_monthly (
     new_defaults INTEGER,            -- новые дефолты месяца
     new_default_ead NUMERIC,         -- EAD новых дефолтов
     provision_charge NUMERIC,        -- резерв_t − резерв_{t−1} + списания_t
-    cor_annualized REAL,             -- charge × 12 / средний портфель
+    cor_annualized REAL,             -- charge × 12 / ((портфель_{t−1} + портфель_t) / 2)
     coverage REAL,                   -- резерв / портфель
     stage2_share REAL,
     stage3_share REAL,
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS ncl_annual (
     provision_charge NUMERIC,
     write_offs NUMERIC,
     recoveries NUMERIC,
-    avg_gross NUMERIC,               -- средний валовый портфель года
+    avg_gross NUMERIC,               -- среднее помесячных (портфель_{t−1} + портфель_t) / 2
     new_defaults INTEGER,
     new_default_ead NUMERIC,
     reserve_end NUMERIC,

@@ -703,3 +703,27 @@ def test_dashboard_text_shows_factor_range():
     p = ncl.RiskParameters(**{**ncl.asdict(ncl.estimate_parameters(make_df(seasoning_rows()), "2012-01", "2012-12")),
                               "forward_looking": {**fl_dict(0.1), "z_min": 5.06, "z_max": 12.85}})
     assert "5.06–12.85" in forward_looking_text(p)
+
+
+# ----------------------------------------------------------------------------
+# Определение CoR: портфель = тело + просроченные проценты, одно среднее (аудит У6)
+# ----------------------------------------------------------------------------
+
+def test_gross_includes_overdue_interest():
+    rows = [row(1, ym, i, bal=1000.0, oi=50.0) for i, ym in enumerate(months(2014, 1, 3), start=1)]
+    m = ncl.run_ncl(make_df(rows), "2014-01", "2014-03")["monthly"]
+    assert m["gross"].tolist() == pytest.approx([1050.0] * 3)
+
+
+def test_annual_average_is_mean_of_monthly_averages_with_prior_month():
+    """Средний портфель года — среднее помесячных (портфель_{t−1} + портфель_t)/2, декабрь прошлого года входит."""
+    bal = {ym: 1000.0 * (k + 1) for k, ym in enumerate(months(2013, 7, 18))}
+    rows = [row(1, ym, k + 1, bal=b) for k, (ym, b) in enumerate(bal.items())]
+    res = ncl.run_ncl(make_df(rows), "2014-01", "2014-12")
+    g = [bal["2013-12"]] + [bal[ym] for ym in months(2014, 1, 12)]
+    expected = np.mean([(a + b) / 2 for a, b in zip(g, g[1:])])
+    a = res["annual"].iloc[0]
+    assert a["avg_gross"] == pytest.approx(expected)
+    assert a["cor"] == pytest.approx(a["provision_charge"] / expected)
+    m = res["monthly"]
+    assert m["cor_annualized"].iloc[0] == pytest.approx(m["provision_charge"].iloc[0] * 12 / ((g[0] + g[1]) / 2))

@@ -409,7 +409,7 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
     ecl = np.where(stage == 3, ecl_s3, ecl)
 
     return pd.DataFrame({"mi": df["mi"], "stage": stage, "ead": ead, "ecl": ecl,
-                         "balance": df["balance_principal"],
+                         "balance": ead,   # валовый портфель: тело + просроченные проценты (аудит У6)
                          "write_off": df["write_off_principal"] + df["write_off_interest"],
                          "recovery": df["recovery_amount"]})
 
@@ -432,8 +432,9 @@ def monthly_ncl(ecl: pd.DataFrame, fd: pd.DataFrame) -> pd.DataFrame:
     g = g.join(nd, how="left").fillna({"new_defaults": 0, "new_default_ead": 0.0})
 
     g["provision_charge"] = g["reserve"].diff().fillna(g["reserve"]) + g["write_offs"]
-    avg_gross = (g["gross"].shift(1, fill_value=0.0) + g["gross"]) / 2
-    g["cor_annualized"] = (g["provision_charge"] * 12 / avg_gross.where(avg_gross > 0)).fillna(0.0)
+    # средний портфель месяца — (портфель_{t−1} + портфель_t)/2; до первого месяца данных портфель 0
+    g["avg_gross"] = (g["gross"].shift(1, fill_value=0.0) + g["gross"]) / 2
+    g["cor_annualized"] = (g["provision_charge"] * 12 / g["avg_gross"].where(g["avg_gross"] > 0)).fillna(0.0)
     g["coverage"] = (g["reserve"] / g["gross"].where(g["gross"] > 0)).fillna(0.0)
     g["stage2_share"] = (g["s2_bal"] / g["gross"].where(g["gross"] > 0)).fillna(0.0)
     g["stage3_share"] = (g["s3_bal"] / g["gross"].where(g["gross"] > 0)).fillna(0.0)
@@ -444,10 +445,15 @@ def monthly_ncl(ecl: pd.DataFrame, fd: pd.DataFrame) -> pd.DataFrame:
 
 
 def annual_ncl(monthly: pd.DataFrame) -> pd.DataFrame:
+    """Годовые показатели. Средний портфель года — среднее помесячных средних (портфель_{t−1} + портфель_t)/2,
+    то же определение, что у помесячного CoR. Без колонки ``avg_gross`` портфель до первого месяца
+    кадра считается равным портфелю первого месяца."""
     m = monthly.assign(year=monthly["period_month"].dt.year)
+    if "avg_gross" not in m:
+        m["avg_gross"] = (m["gross"].shift(1).fillna(m["gross"]) + m["gross"]) / 2
     a = m.groupby("year").agg(
         provision_charge=("provision_charge", "sum"), write_offs=("write_offs", "sum"),
-        recoveries=("recoveries", "sum"), avg_gross=("gross", "mean"),
+        recoveries=("recoveries", "sum"), avg_gross=("avg_gross", "mean"),
         new_defaults=("new_defaults", "sum"), new_default_ead=("new_default_ead", "sum"),
         reserve_end=("reserve", "last"), coverage_end=("coverage", "last"),
         stage3_share_end=("stage3_share", "last"), stage3_coverage_end=("stage3_coverage", "last"),
