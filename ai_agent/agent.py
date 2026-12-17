@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, text
 
 from config import AgentConfig
 from logging_utils import log_agent_interaction, log_sql_event
+from rate_limit import RateLimiter
 from sql_guard import READ_ONLY_MESSAGE, is_read_only_sql, readonly_sqlite_uri
 
 
@@ -99,7 +100,7 @@ class CreditSimulationAgent:
     - Default rate: первые дефолты месяца / кредиты со статусом 'active' в прошлом месяце.
     - Vintage PD 12m: доля кредитов когорты (loan_issue.cohort_month) с первым дефолтом при MOB 0–11.
     - Recovery rate: SUM(recovery_amount) по кредиту / его EAD. LGD = 1 − recovery rate (в данных около 0.6).
-    - Provision charge = резерв_t − резерв_{t−1} + списания_t. Cost of Risk = Σ charge / средний портфель.
+    - Provision charge = резерв(t) − резерв(t−1) + списания(t). Cost of Risk = Σ charge / средний портфель.
       NCL rate = списания / средний портфель. Готовые значения — в таблицах ncl_* (не пересчитывай их по факту).
 
     ## Период данных
@@ -175,8 +176,10 @@ class CreditSimulationAgent:
         
         self.logger.info(f"Подключение к БД: {config.db_path}")
         
-        # Инициализация LLM
+        # Инициализация LLM и лимита запросов к ней (у заглушки лимита нет)
         self._init_llm()
+        self.rate_limiter = RateLimiter(
+            0 if config.llm_provider == "stub" else config.openai_max_requests_per_minute)
         
         # Создание SQL-агента
         self._create_agent()
@@ -200,6 +203,10 @@ class CreditSimulationAgent:
                 temperature=self.config.openai_temperature,  # Используем ту же температуру
                 api_key=self.config.get_api_key()
             )
+        elif self.config.llm_provider == "stub":
+            from stub_llm import StubSQLLLM
+            self.logger.info("Инициализация заглушки LLM (без внешнего API)")
+            self.llm = StubSQLLLM()
         else:
             raise ValueError(f"Неизвестный провайдер: {self.config.llm_provider}")
     
@@ -282,6 +289,7 @@ class CreditSimulationAgent:
         """
         self.logger.info(f"Получен вопрос: {question}")
         import time
+        self.rate_limiter.acquire()
         t0 = time.perf_counter()
         try:
             response = self.agent.invoke({"input": question})

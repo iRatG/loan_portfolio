@@ -290,6 +290,21 @@ def load_config_table() -> pd.DataFrame:
         return pd.DataFrame(columns=["section","parameter","value","description"])
 
 
+def _ask(agent, question: str) -> None:
+    """Задать вопрос агенту и показать ответ в чате."""
+    st.session_state.messages.append({"role": "user", "content": question})
+    with st.chat_message("user"):
+        st.markdown(question)
+    with st.chat_message("assistant"):
+        with st.spinner("🔍 Анализирую..."):
+            result = agent.query(question)
+        if result["success"]:
+            st.markdown(result["answer"])
+            st.session_state.messages.append({"role": "assistant", "content": result["answer"]})
+        else:
+            st.error(f"Ошибка: {result['error']}")
+
+
 def tab_chat(agent):
     """Вкладка с чатом."""
     st.header("💬 Чат с AI-агентом")
@@ -322,43 +337,19 @@ def tab_chat(agent):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
     
-    # Обработка отложенного вопроса
+    # Обработка вопроса из примеров
     if "pending_question" in st.session_state:
         question = st.session_state.pending_question
         del st.session_state.pending_question
-        
-        st.session_state.messages.append({"role": "user", "content": question})
-        with st.chat_message("user"):
-            st.markdown(question)
-        
-        with st.chat_message("assistant"):
-            with st.spinner("🔍 Анализирую..."):
-                result = agent.query(question)
-            
-            if result["success"]:
-                st.markdown(result["answer"])
-                st.session_state.messages.append({"role": "assistant", "content": result["answer"]})
-            else:
-                st.error(f"Ошибка: {result['error']}")
-    
-    # Поле ввода
-    if prompt := st.chat_input("Задайте вопрос..."):
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
-        
-        with st.chat_message("assistant"):
-            with st.spinner("🔍 Анализирую..."):
-                result = agent.query(prompt)
-            
-            if result["success"]:
-                st.markdown(result["answer"])
-                st.session_state.messages.append({"role": "assistant", "content": result["answer"]})
-            else:
-                st.error(f"Ошибка: {result['error']}")
-        
-        st.rerun()
-    
+        _ask(agent, question)
+
+    # Поле ввода. st.chat_input нельзя размещать внутри st.tabs, поэтому — форма.
+    with st.form("chat_form", clear_on_submit=True):
+        prompt = st.text_input("Ваш вопрос", key="chat_question", placeholder="Задайте вопрос...")
+        submitted = st.form_submit_button("Спросить")
+    if submitted and prompt.strip():
+        _ask(agent, prompt.strip())
+
     # Управление
     col1, col2, col3 = st.columns(3)
     with col1:

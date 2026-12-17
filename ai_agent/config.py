@@ -21,7 +21,7 @@ class AgentConfig(BaseSettings):
         description="API ключ OpenAI"
     )
     openai_model: str = Field(
-        default="gpt-3.5-turbo",
+        default="gpt-4o-mini",
         description="Модель OpenAI"
     )
     openai_max_tokens: int = Field(
@@ -49,14 +49,14 @@ class AgentConfig(BaseSettings):
         description="API ключ Anthropic"
     )
     anthropic_model: str = Field(
-        default="claude-3-sonnet-20240229",
+        default="claude-sonnet-5-5",
         description="Модель Anthropic Claude"
     )
     
     # Провайдер LLM
-    llm_provider: Literal["openai", "anthropic"] = Field(
-        default="openai",
-        description="Провайдер LLM"
+    llm_provider: Literal["openai", "anthropic", "stub"] = Field(
+        default="stub",
+        description="Провайдер LLM; stub — локальная заглушка без внешнего API (stub_llm.py)"
     )
     
     # База данных
@@ -125,15 +125,17 @@ class AgentConfig(BaseSettings):
         """Получить API ключ для текущего провайдера."""
         if self.llm_provider == "openai":
             return self.openai_api_key or os.getenv("OPENAI_API_KEY")
-        else:
+        if self.llm_provider == "anthropic":
             return self.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY")
+        return None  # stub: ключ не нужен
     
     def get_model_name(self) -> str:
         """Получить название модели для текущего провайдера."""
         if self.llm_provider == "openai":
             return self.openai_model
-        else:
+        if self.llm_provider == "anthropic":
             return self.anthropic_model
+        return "stub"
     
     def setup_logging(self):
         """Настроить логирование."""

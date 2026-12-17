@@ -1,0 +1,125 @@
+{
+  "description": "Эталонный набор вопросов к AI-агенту. reference_sql — правильный запрос. Исход ответа: correct — в тексте есть каждое число результата (допуск max(0.05, 1%) для чисел меньше 100 и 0.1% для остальных; проценты можно дать долями); refused — в ответе нет чисел (честный отказ); wrong — числа есть, но не те; error — агент вернул ошибку. stub = true — вопрос из основного набора, на котором проверялась заглушка LLM. holdout = true — перефразированные вопросы, под которые правила заглушки не подгонялись.",
+  "items": [
+    {
+      "id": "loans_total",
+      "stub": true,
+      "question": "Сколько кредитов в базе?",
+      "reference_sql": "SELECT COUNT(*) FROM loan_issue"
+    },
+    {
+      "id": "loans_2013",
+      "stub": true,
+      "question": "Сколько кредитов выдано в 2013 году?",
+      "reference_sql": "SELECT COUNT(*) FROM loan_issue WHERE substr(issue_date, 1, 4) = '2013'"
+    },
+    {
+      "id": "cor_2015",
+      "stub": true,
+      "question": "Какой Cost of Risk в 2015 году?",
+      "reference_sql": "SELECT ROUND(100 * cor, 2) FROM ncl_annual WHERE year = 2015"
+    },
+    {
+      "id": "par90_2015_12",
+      "stub": true,
+      "question": "Какой PAR90 на декабрь 2015?",
+      "reference_sql": "SELECT ROUND(100.0 * SUM(CASE WHEN overdue_days >= 90 THEN balance_principal ELSE 0 END) / NULLIF(SUM(balance_principal), 0), 2) FROM credit_fact_history WHERE substr(period_month, 1, 7) = '2015-12'"
+    },
+    {
+      "id": "defaults_2014",
+      "stub": true,
+      "question": "Сколько новых дефолтов было в 2014 году?",
+      "reference_sql": "SELECT COUNT(*) FROM (SELECT loan_id, MIN(period_month) AS pm FROM credit_fact_history WHERE status = 'default' GROUP BY loan_id) WHERE substr(pm, 1, 4) = '2014'"
+    },
+    {
+      "id": "avg_amount",
+      "question": "Какой средний размер кредита в рублях?",
+      "reference_sql": "SELECT ROUND(AVG(loan_amount), 0) FROM loan_issue",
+      "stub": true
+    },
+    {
+      "id": "total_amount",
+      "question": "Какой общий объём выдач в рублях?",
+      "reference_sql": "SELECT ROUND(SUM(loan_amount), 0) FROM loan_issue",
+      "stub": true
+    },
+    {
+      "id": "avg_rate",
+      "question": "Какая средняя ставка по всем выданным кредитам, % годовых?",
+      "reference_sql": "SELECT ROUND(AVG(interest_rate), 2) FROM loan_issue",
+      "stub": true
+    },
+    {
+      "id": "active_2015_12",
+      "question": "Сколько активных кредитов на декабрь 2015 года?",
+      "reference_sql": "SELECT COUNT(*) FROM credit_fact_history WHERE status = 'active' AND substr(period_month, 1, 7) = '2015-12'",
+      "stub": true
+    },
+    {
+      "id": "lgd",
+      "question": "Какой LGD в модели NCL, в процентах?",
+      "reference_sql": "SELECT ROUND(100 * value, 1) FROM ncl_parameters WHERE parameter = 'lgd' AND key = 'all'",
+      "stub": true
+    },
+    {
+      "id": "coverage_2015",
+      "question": "Какое покрытие резервом на конец 2015 года, в процентах?",
+      "reference_sql": "SELECT ROUND(100 * coverage_end, 2) FROM ncl_annual WHERE year = 2015",
+      "stub": true
+    },
+    {
+      "id": "ncl_rate_2015",
+      "question": "Какой NCL rate в 2015 году, в процентах?",
+      "reference_sql": "SELECT ROUND(100 * ncl_rate, 2) FROM ncl_annual WHERE year = 2015",
+      "stub": true
+    },
+    {
+      "id": "h_loans_word",
+      "holdout": true,
+      "question": "Какое количество займов выдал банк?",
+      "reference_sql": "SELECT COUNT(*) FROM loan_issue"
+    },
+    {
+      "id": "h_loans_2014",
+      "holdout": true,
+      "question": "Сколько было выдано кредитов за 2014 год?",
+      "reference_sql": "SELECT COUNT(*) FROM loan_issue WHERE substr(issue_date, 1, 4) = '2014'"
+    },
+    {
+      "id": "h_cor_2014",
+      "holdout": true,
+      "question": "Чему равен CoR за 2014?",
+      "reference_sql": "SELECT ROUND(100 * cor, 2) FROM ncl_annual WHERE year = 2014"
+    },
+    {
+      "id": "h_par90_words",
+      "holdout": true,
+      "question": "Какая доля портфеля с просрочкой 90+ дней в декабре 2015?",
+      "reference_sql": "SELECT ROUND(100.0 * SUM(CASE WHEN overdue_days >= 90 THEN balance_principal ELSE 0 END) / NULLIF(SUM(balance_principal), 0), 2) FROM credit_fact_history WHERE substr(period_month, 1, 7) = '2015-12'"
+    },
+    {
+      "id": "h_defaults_2015",
+      "holdout": true,
+      "question": "Сколько кредитов ушло в дефолт в 2015 году?",
+      "reference_sql": "SELECT COUNT(*) FROM (SELECT loan_id, MIN(period_month) AS pm FROM credit_fact_history WHERE status = 'default' GROUP BY loan_id) WHERE substr(pm, 1, 4) = '2015'"
+    },
+    {
+      "id": "h_avg_sum",
+      "holdout": true,
+      "question": "Средняя сумма кредита?",
+      "reference_sql": "SELECT ROUND(AVG(loan_amount), 0) FROM loan_issue"
+    },
+    {
+      "id": "h_lgd_words",
+      "holdout": true,
+      "question": "Какая доля потерь при дефолте (LGD)?",
+      "reference_sql": "SELECT ROUND(100 * value, 1) FROM ncl_parameters WHERE parameter = 'lgd' AND key = 'all'"
+    },
+    {
+      "id": "h_active_2014_06",
+      "holdout": true,
+      "question": "Сколько кредитов было активно в июне 2014?",
+      "reference_sql": "SELECT COUNT(*) FROM credit_fact_history WHERE status = 'active' AND substr(period_month, 1, 7) = '2014-06'"
+    }
+  ]
+}

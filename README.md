@@ -163,7 +163,21 @@ cd ai_agent && streamlit run app_streamlit_advanced.py                  # http:/
 |---|---|---|
 | ![Выдачи](docs/img/plot_amount_sum.png) | ![PAR](docs/img/risk_plot_par.png) | ![NCL](docs/img/ncl_cor.png) |
 
-**AI-агент** (LangChain): вопрос на русском превращается в SQL, агент выполняет запрос и отвечает текстом. Работает через OpenAI или Anthropic. Ключи хранятся в `ai_agent/.env`: скопируйте `ai_agent/env.example` в `.env` и заполните. Интерфейсы — Streamlit, CLI (`python cli.py`) и пакетный режим (`batch.py`). Примеры вопросов: «Какая доля портфеля в просрочке 30+?», «Динамика PAR30 в 2014–2015», «Какой Cost of Risk в 2015 году?». Спека — [ai-sql-agent](openspec/specs/ai-sql-agent/spec.md).
+**AI-агент** (LangChain 0.3): вопрос на русском превращается в SQL, агент выполняет запрос только на чтение и отвечает текстом. Интерфейсы — Streamlit, CLI (`python cli.py`) и пакетный режим (`batch.py`). Примеры вопросов: «Какая доля портфеля в просрочке 30+?», «Динамика PAR30 в 2014–2015», «Какой Cost of Risk в 2015 году?». Спека — [ai-sql-agent](openspec/specs/ai-sql-agent/spec.md).
+
+Провайдер задаётся в `ai_agent/.env` (шаблон — `ai_agent/env.example`):
+
+- `LLM_PROVIDER=stub` — по умолчанию. Заглушка без внешнего API: по правилам отвечает на вопросы о базовых метриках (число и объём выдач, средняя ставка, активные кредиты, дефолты, PAR, CoR, NCL rate, покрытие, LGD), на остальные честно отказывается. Нужна, чтобы проверять агента и интерфейсы без ключа.
+- `LLM_PROVIDER=openai` или `anthropic` — настоящая модель, ключ в `OPENAI_API_KEY` или `ANTHROPIC_API_KEY`. Лимит `OPENAI_MAX_REQUESTS_PER_MINUTE` применяется к обоим провайдерам.
+
+Точность агента проверяется на эталонном наборе из 20 вопросов с проверенным SQL (`ai_agent/eval_questions.json`, из них 8 — перефразировки, под которые заглушка не подгонялась):
+
+```bash
+cd ai_agent && python evaluate.py                    # провайдер из .env
+cd ai_agent && python evaluate.py --provider stub    # заглушка
+```
+
+Ответ засчитывается, если в нём есть каждое число эталонного результата. Исходы: верно, отказ (в ответе нет чисел), неверно, ошибка. Отчёт — `logs/eval_report.json`. Заглушка на полной базе: 18 из 20 верно, 2 отказа, 0 неверных. Точность настоящих моделей будет измерена, когда появится ключ.
 
 ## Метрики
 
