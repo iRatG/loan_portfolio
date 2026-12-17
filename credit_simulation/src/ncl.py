@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -49,6 +49,9 @@ class RiskParameters:
     recovery_curve: List[float]
     lgd: float
     defaults_for_lgd: int
+    ttd12: Dict[str, float] = field(default_factory=dict)        # среднее время до дефолта, мес. (горизонт 12)
+    ttd_lifetime: Dict[str, float] = field(default_factory=dict)  # то же для lifetime
+    discounted: bool = False
 
     @property
     def recovery_tail(self) -> np.ndarray:
@@ -108,15 +111,19 @@ def estimate_pd(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int) 
     dmi = act["loan_id"].map(fd["default_mi"])
     within12 = (dmi > act["mi"]) & (dmi <= act["mi"] + 12)
     ever = dmi > act["mi"]
-    g = pd.DataFrame({"b": act["DPD_bucket"], "w": within12, "e": ever}).groupby("b").agg(
-        n=("w", "size"), pd12=("w", "mean"), pdl=("e", "mean"))
-    pd12, pdl, n = {}, {}, {}
-    for b in PERFORMING_BUCKETS:
-        if b in g.index:
-            pd12[b], pdl[b], n[b] = float(g.at[b, "pd12"]), float(g.at[b, "pdl"]), int(g.at[b, "n"])
-        else:
-            pd12[b], pdl[b], n[b] = 0.0, 0.0, 0
-    return pd12, pdl, n
+    wait = dmi - act["mi"]
+    g = pd.DataFrame({
+        "b": act["DPD_bucket"], "w": within12, "e": ever,
+        "t12": wait.where(within12), "tl": wait.where(ever),
+    }).groupby("b").agg(n=("w", "size"), pd12=("w", "mean"), pdl=("e", "mean"), t12=("t12", "mean"),
+                        tl=("tl", "mean"))
+    g = g.reindex(PERFORMING_BUCKETS)
+    pd12 = {b: float(g.at[b, "pd12"]) if pd.notna(g.at[b, "pd12"]) else 0.0 for b in PERFORMING_BUCKETS}
+    pdl = {b: float(g.at[b, "pdl"]) if pd.notna(g.at[b, "pdl"]) else 0.0 for b in PERFORMING_BUCKETS}
+    n = {b: int(g.at[b, "n"]) if pd.notna(g.at[b, "n"]) else 0 for b in PERFORMING_BUCKETS}
+    t12 = {b: float(g.at[b, "t12"]) if pd.notna(g.at[b, "t12"]) else 0.0 for b in PERFORMING_BUCKETS}
+    tl = {b: float(g.at[b, "tl"]) if pd.notna(g.at[b, "tl"]) else 0.0 for b in PERFORMING_BUCKETS}
+    return pd12, pdl, n, t12, tl
 
 
 def estimate_recovery(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi: int) -> tuple:
@@ -139,17 +146,33 @@ def estimate_recovery(df: pd.DataFrame, fd: pd.DataFrame, start_mi: int, end_mi:
 def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.DataFrame] = None) -> RiskParameters:
     fd = first_defaults(df) if fd is None else fd
     s, e = ym_index(start), ym_index(end)
-    pd12, pdl, n = estimate_pd(df, fd, s, e)
+    pd12, pdl, n, t12, tl = estimate_pd(df, fd, s, e)
     curve, lgd, ndef = estimate_recovery(df, fd, s, e)
-    return RiskParameters(start, end, pd12, pdl, n, curve, lgd, ndef)
+    return RiskParameters(start, end, pd12, pdl, n, curve, lgd, ndef, t12, tl)
 
 
 # ----------------------------------------------------------------------------
 # ECL и агрегаты
 # ----------------------------------------------------------------------------
 
-def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame) -> pd.DataFrame:
-    """Стадия и ECL каждой строки факта."""
+def discounted_tail(curve: List[float], k: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """Σ_{j>k} R(j) × (1+r)^−(j−k) для каждой пары (k, r)."""
+    rc = np.asarray(curve, dtype=float)
+    if rc.size == 0 or k.size == 0:
+        return np.zeros(k.size)
+    j = np.arange(1, rc.size + 1)[None, :]
+    lag = j - k[:, None]
+    w = np.where(lag > 0, rc[None, :] * (1.0 + r[:, None]) ** (-np.maximum(lag, 0)), 0.0)
+    return w.sum(axis=1)
+
+
+def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame,
+                monthly_rate: Optional[pd.Series] = None) -> pd.DataFrame:
+    """Стадия и ECL каждой строки факта.
+
+    ``monthly_rate`` — месячная ставка кредита (interest_rate / 1200), индекс loan_id.
+    Если задана, ECL дисконтируется (design.md change ``ncl-discounting``).
+    """
     ead = df["balance_principal"] + df["overdue_interest"]
     s3 = (df["overdue_days"] >= 90) | (df["status"] == "default")
     s2 = ~s3 & (df["overdue_days"] >= 30)
@@ -157,13 +180,27 @@ def compute_ecl(df: pd.DataFrame, params: RiskParameters, fd: pd.DataFrame) -> p
 
     pd12 = df["DPD_bucket"].map(params.pd12).fillna(0.0)
     pdl = df["DPD_bucket"].map(params.pd_lifetime).fillna(0.0)
-    ecl = np.where(stage == 1, pd12 * params.lgd * ead, pdl * params.lgd * ead)
-
-    tail = params.recovery_tail
-    k = (df["MOB"] - df["loan_id"].map(fd["default_mob"])).fillna(0).clip(lower=0).astype(int)
-    k = k.clip(upper=len(tail) - 1)
+    k = (df["MOB"] - df["loan_id"].map(fd["default_mob"])).fillna(0).clip(lower=0).astype(int).to_numpy()
     ead_def = df["loan_id"].map(fd["ead"]).fillna(ead)
-    ecl_s3 = np.maximum(0.0, ead - ead_def * tail[k.to_numpy()])
+
+    if monthly_rate is None:
+        ecl = np.where(stage == 1, pd12 * params.lgd * ead, pdl * params.lgd * ead)
+        tail = params.recovery_tail
+        ecl_s3 = np.maximum(0.0, ead - ead_def * tail[np.minimum(k, len(tail) - 1)])
+    else:
+        rate = df["loan_id"].map(monthly_rate).fillna(0.0)
+        loans = monthly_rate.index.to_numpy()
+        lgd_loan = pd.Series(1.0 - discounted_tail(params.recovery_curve, np.zeros(len(loans), dtype=int),
+                                                   monthly_rate.to_numpy(dtype=float)), index=loans)
+        lgd_disc = df["loan_id"].map(lgd_loan).fillna(params.lgd)
+        tau = np.where(stage == 1, df["DPD_bucket"].map(params.ttd12).fillna(0.0),
+                       df["DPD_bucket"].map(params.ttd_lifetime).fillna(0.0))
+        pd_row = np.where(stage == 1, pd12, pdl)
+        ecl = pd_row * lgd_disc * ead * (1.0 + rate) ** (-tau)
+        ecl_s3 = np.zeros(len(df))
+        m3 = stage == 3
+        tail3 = discounted_tail(params.recovery_curve, k[m3], rate.to_numpy(dtype=float)[m3])
+        ecl_s3[m3] = np.maximum(0.0, ead.to_numpy()[m3] - ead_def.to_numpy()[m3] * tail3)
     ecl = np.where(stage == 3, ecl_s3, ecl)
 
     return pd.DataFrame({"mi": df["mi"], "stage": stage, "ead": ead, "ecl": ecl,
@@ -215,11 +252,22 @@ def annual_ncl(monthly: pd.DataFrame) -> pd.DataFrame:
     return a
 
 
-def run_ncl(df: pd.DataFrame, start: str, end: str) -> dict:
-    """Полный расчёт: параметры, помесячные и годовые показатели в окне [start, end]."""
+def load_monthly_rates(engine: Engine) -> pd.Series:
+    """Месячная ставка кредита (interest_rate, % годовых / 1200), индекс loan_id."""
+    with engine.begin() as conn:
+        r = pd.read_sql(text("SELECT loan_id, interest_rate FROM loan_issue"), conn)
+    return (r.set_index("loan_id")["interest_rate"] / 1200.0).astype(float)
+
+
+def run_ncl(df: pd.DataFrame, start: str, end: str, monthly_rate: Optional[pd.Series] = None) -> dict:
+    """Полный расчёт: параметры, помесячные и годовые показатели в окне [start, end].
+
+    С ``monthly_rate`` ECL дисконтируется по ставке кредита.
+    """
     fd = first_defaults(df)
     params = estimate_parameters(df, start, end, fd)
-    monthly = monthly_ncl(compute_ecl(df, params, fd), fd)
+    params.discounted = monthly_rate is not None
+    monthly = monthly_ncl(compute_ecl(df, params, fd, monthly_rate), fd)
     s, e = ym_index(start), ym_index(end)
     monthly = monthly[monthly["mi"].between(s, e)].drop(columns=["mi"]).reset_index(drop=True)
     return {"parameters": params, "monthly": monthly, "annual": annual_ncl(monthly)}
@@ -286,10 +334,12 @@ def backtest(df: pd.DataFrame, start: str, end: str, asof: str) -> pd.DataFrame:
 
 def parameters_to_rows(p: RiskParameters) -> pd.DataFrame:
     rows = [("window_start", p.window_start, None, None), ("window_end", p.window_end, None, None),
-            ("lgd", "all", p.lgd, p.defaults_for_lgd)]
+            ("lgd", "all", p.lgd, p.defaults_for_lgd), ("discounted", "all", float(p.discounted), None)]
     for b in PERFORMING_BUCKETS:
         rows.append(("pd12", b, p.pd12[b], p.pd_observations[b]))
         rows.append(("pd_lifetime", b, p.pd_lifetime[b], p.pd_observations[b]))
+        rows.append(("ttd12", b, p.ttd12.get(b, 0.0), p.pd_observations[b]))
+        rows.append(("ttd_lifetime", b, p.ttd_lifetime.get(b, 0.0), p.pd_observations[b]))
     rows += [("recovery", str(j), r, p.defaults_for_lgd) for j, r in enumerate(p.recovery_curve, start=1)]
     return pd.DataFrame(rows, columns=["parameter", "key", "value", "observations"])
 
@@ -299,6 +349,7 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
         return df[df["parameter"] == name].set_index("key")
 
     pd12, pdl, lgd = by_key("pd12"), by_key("pd_lifetime"), by_key("lgd")
+    t12, tl, disc = by_key("ttd12"), by_key("ttd_lifetime"), by_key("discounted")
     rec = by_key("recovery")
     rec = rec.set_index(rec.index.astype(int)).sort_index()
     return RiskParameters(
@@ -310,6 +361,9 @@ def parameters_from_rows(df: pd.DataFrame) -> RiskParameters:
         recovery_curve=[float(v) for v in rec["value"]],
         lgd=float(lgd.at["all", "value"]),
         defaults_for_lgd=int(lgd.at["all", "observations"]),
+        ttd12={b: float(t12.at[b, "value"]) for b in PERFORMING_BUCKETS if b in t12.index},
+        ttd_lifetime={b: float(tl.at[b, "value"]) for b in PERFORMING_BUCKETS if b in tl.index},
+        discounted=bool(disc["value"].iloc[0]) if not disc.empty else False,
     )
 
 
@@ -350,6 +404,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--outdir", default="logs")
     parser.add_argument("--start", default="2010-01")
     parser.add_argument("--end", default="2015-12")
+    parser.add_argument("--discount", action="store_true",
+                        help="дисконтировать ECL по ставке кредита (interest_rate / 12)")
     parser.add_argument("--backtest", metavar="YYYY-MM",
                         help="проверка вне выборки: PD12 по данным до даты против дефолтов следующих 12 мес.")
     args = parser.parse_args(argv)
@@ -362,7 +418,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.backtest:
         run_backtest_cli(df, args)
         return
-    res = run_ncl(df, args.start, args.end)
+    res = run_ncl(df, args.start, args.end, load_monthly_rates(engine) if args.discount else None)
     out = Path(args.outdir)
     out.mkdir(parents=True, exist_ok=True)
     res["monthly"].to_csv(out / "ncl_monthly.csv", index=False)
@@ -372,7 +428,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     save_results(engine, res)
 
     p = res["parameters"]
-    print(f"LGD = {p.lgd:.1%} (по {p.defaults_for_lgd} дефолтам)")
+    print(f"LGD = {p.lgd:.1%} (по {p.defaults_for_lgd} дефолтам); "
+          f"дисконтирование: {'да' if p.discounted else 'нет'}")
     print("PD12:", {b: round(v, 4) for b, v in p.pd12.items()})
     cols = ["year", "cor", "ncl_rate", "coverage_end", "stage3_share_end", "new_defaults"]
     print(res["annual"][cols].to_string(index=False, float_format=lambda x: f"{x:.4f}"))

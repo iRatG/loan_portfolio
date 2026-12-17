@@ -126,7 +126,8 @@ def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -
         dcc.Graph(figure=fig_res), dcc.Graph(figure=fig_cor),
         html.H4(f"Параметры риска (окно {p.window_start} – {p.window_end})"),
         html.P(f"LGD = {p.lgd:.1%} по {p.defaults_for_lgd} закрытым дефолтам; "
-               f"кривая взыскания — {len(p.recovery_curve)} мес."),
+               f"кривая взыскания — {len(p.recovery_curve)} мес.; "
+               f"ECL {'дисконтирован по ставке кредита' if p.discounted else 'без дисконтирования'}."),
         param_table,
     ]
 

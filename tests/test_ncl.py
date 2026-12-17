@@ -1,4 +1,5 @@
 """Тесты модуля NCL на синтетическом факте (спека ncl-cost-of-risk)."""
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -252,3 +253,68 @@ def test_backtest_without_horizon_creates_nothing(tmp_path, capsys):
     ncl.main(["--conn", f"sqlite:///{db}", "--outdir", str(out), "--start", "2011-01", "--backtest", "2012-12"])
     assert (out / "ncl_backtest.csv").exists()
     assert ncl.load_results(engine) is None  # таблицы NCL backtest не трогает
+
+
+def discount_fixture():
+    rows = []
+    # кредит 1: 3 месяца в "0", дефолт, 2 месяца взыскания, списание
+    for i, ym in enumerate(months(2012, 1, 3), start=1):
+        rows.append(row(1, ym, i, bal=10_000.0))
+    rows.append(row(1, "2012-04", 4, bucket="90+", status="default", days=90, bal=10_000.0))
+    rows.append(row(1, "2012-05", 5, bucket="90+", status="default", days=120, bal=8_000.0, rec=2_000.0))
+    rows.append(row(1, "2012-06", 6, bucket="90+", status="written_off", days=150, bal=0.0, rec=1_000.0,
+                    wo_p=7_000.0))
+    # кредит 2: живёт без просрочки
+    for i, ym in enumerate(months(2012, 1, 6), start=1):
+        rows.append(row(2, ym, i, bucket="1-30" if i == 3 else "0", days=10 if i == 3 else 0, bal=5_000.0))
+    return ncl.prepare(pd.DataFrame(rows))
+
+
+def test_time_to_default_estimated():
+    df = discount_fixture()
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12")
+    # строки кредита 1 в "0": MOB 1, 2, 3 → дефолт через 3, 2, 1 мес.
+    assert p.ttd12["0"] == pytest.approx(2.0)
+    assert p.ttd_lifetime["0"] == pytest.approx(2.0)
+    assert p.recovery_curve == pytest.approx([0.2, 0.1])
+
+
+def test_discount_with_zero_rate_matches_undiscounted():
+    df = discount_fixture()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd)
+    plain = ncl.compute_ecl(df, p, fd)
+    zero = ncl.compute_ecl(df, p, fd, pd.Series({1: 0.0, 2: 0.0}))
+    assert zero["ecl"].tolist() == pytest.approx(plain["ecl"].tolist())
+
+
+def test_discount_raises_stage3_and_lowers_performing():
+    df = discount_fixture()
+    fd = ncl.first_defaults(df)
+    p = ncl.estimate_parameters(df, "2012-01", "2012-12", fd)
+    r = 0.24 / 12
+    plain = ncl.compute_ecl(df, p, fd)
+    disc = ncl.compute_ecl(df, p, fd, pd.Series({1: r, 2: r}))
+    s3 = (plain["stage"] == 3).to_numpy()
+    # месяц дефолта: EAD 10 000, взыскание 20% через 1 мес. и 10% через 2 мес.
+    i = int(np.flatnonzero(s3)[0])
+    assert disc["ecl"].iloc[i] == pytest.approx(10_000 - 10_000 * (0.2 / (1 + r) + 0.1 / (1 + r) ** 2))
+    assert (disc["ecl"][s3] >= plain["ecl"][s3] - 1e-9).all()
+    assert disc["ecl"][s3].sum() > plain["ecl"][s3].sum()
+    # Stage 1: LGD растёт от дисконтирования взыскания, но убыток дисконтируется на τ
+    s1 = (plain["stage"] == 1).to_numpy() & (plain["ecl"] > 0).to_numpy()
+    lgd_disc = 1 - (0.2 / (1 + r) + 0.1 / (1 + r) ** 2)
+    ratio = lgd_disc / p.lgd * (1 + r) ** (-p.ttd12["0"])
+    zero_rows = s1 & (df["DPD_bucket"] == "0").to_numpy()
+    assert (disc["ecl"][zero_rows] / plain["ecl"][zero_rows]).tolist() == pytest.approx([ratio] * int(zero_rows.sum()))
+
+
+def test_parameters_roundtrip_with_discount_flag(tmp_path):
+    from sqlalchemy import create_engine
+    df = discount_fixture()
+    res = ncl.run_ncl(df, "2012-01", "2012-12", pd.Series({1: 0.02, 2: 0.02}))
+    engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ncl.save_results(engine, res)
+    loaded = ncl.load_results(engine)["parameters"]
+    assert loaded.discounted is True
+    assert loaded == res["parameters"]
