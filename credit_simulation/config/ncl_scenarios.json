@@ -4,6 +4,7 @@
   "multiplier_bounds": [0.25, 4.0],
   "beta_prior_mean": 0.0,
   "beta_prior_sd": 0.1,
+  "clip_to_estimation_range": true,
   "scenarios": [
     {"name": "base", "weight": 0.6, "rate_cbr_shift": 0.0},
     {"name": "negative", "weight": 0.3, "rate_cbr_shift": 5.0},
