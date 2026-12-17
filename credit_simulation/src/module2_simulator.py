@@ -1,103 +1,138 @@
+"""Модуль 2: эмуляция операционного факта по кредитам.
+
+Для каждого кредита из ``loan_issue`` помесячно моделируются платежи, просрочка,
+DPD-бакеты, cure, шумовые сценарии, фаза после срока, дефолт, взыскание и списание.
+Результат — таблица ``credit_fact_history``. Требования — спека
+``loan-lifecycle-simulation`` (openspec).
+
+Запуск из корня проекта::
+
+    python -m credit_simulation.src.module2_simulator [--workers N] [--seed 42]
+"""
 from __future__ import annotations
 
+import argparse
 import json
 import logging
+import os
+import time
+from calendar import monthrange
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import date
-from calendar import monthrange
+from decimal import ROUND_HALF_UP, Decimal, getcontext
 from pathlib import Path
 from random import Random
-from typing import Dict, List, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from credit_simulation.src.utils.config_loader import get_project_root, load_settings
 from credit_simulation.src.database.connection import get_engine, run_ddl_sqlite, run_sql_file
-from decimal import Decimal, ROUND_HALF_UP, getcontext
+from credit_simulation.src.generators.macro_calculator import (
+    get_seasonal_params,
+    interpolate_monthly_macro,
+    load_macro_reference,
+    load_season_reference,
+    month_key,
+)
+from credit_simulation.src.utils.config_loader import get_project_root, load_settings
+from credit_simulation.src.utils.settings import (
+    AppSettings,
+    NoiseSettings,
+    RecoverySettings,
+    load_migration_matrix,
+    load_noise,
+    load_recovery,
+)
 
-
-DDL_CREDIT_FACT = """
-DROP TABLE IF EXISTS credit_fact_history;
-CREATE TABLE credit_fact_history (
-    loan_id INTEGER NOT NULL,
-    period_month TEXT NOT NULL,
-    MOB INTEGER NOT NULL,
-    balance_principal NUMERIC NOT NULL,
-    overdue_principal NUMERIC NOT NULL,
-    interest_scheduled NUMERIC NOT NULL,
-    overdue_interest NUMERIC NOT NULL,
-    scheduled_payment NUMERIC NOT NULL,
-    actual_payment NUMERIC NOT NULL,
-    DPD_bucket TEXT NOT NULL,
-    overdue_days INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    migration_scenario TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    batch_id TEXT NOT NULL,
-    UNIQUE(loan_id, period_month, batch_id)
-);
-CREATE INDEX IF NOT EXISTS idx_fact_loan ON credit_fact_history(loan_id);
-CREATE INDEX IF NOT EXISTS idx_fact_month ON credit_fact_history(period_month);
-"""
-
+getcontext().prec = 28
 
 BUCKETS = ["0", "1-30", "31-60", "61-90", "90+"]
+ORDER = {b: i for i, b in enumerate(BUCKETS)}
+LOWER_DAYS = {"0": 0, "1-30": 1, "31-60": 31, "61-90": 61, "90+": 91}
+UPPER_DAYS: Dict[str, Optional[int]] = {"0": 0, "1-30": 30, "31-60": 60, "61-90": 90, "90+": None}
+
+TWO = Decimal("0.01")
+ZERO = Decimal("0")
+EPS = Decimal("0.005")
+
+# Порядок колонок строки факта (совпадает с sql/create_fact_tables.sql без служебных полей)
+FACT_COLUMNS = [
+    "loan_id", "period_month", "MOB", "DPD_bucket", "overdue_days",
+    "balance_principal", "overdue_principal", "interest_scheduled", "overdue_interest",
+    "scheduled_payment", "actual_payment", "paid_principal", "paid_interest",
+    "recovery_amount", "write_off_principal", "write_off_interest",
+    "status", "migration_scenario", "macro_rate_cbr", "macro_employment_rate", "season_factor",
+    "batch_id",
+]
+
+MAX_EXTRA_MONTHS = 240  # предохранитель от бесконечного цикла после срока
 
 
-@dataclass
-class ProductSpec:
-    code: str
-    type: str
-    base_margin: float
-    fee_rate: float
+def q(x: Decimal) -> Decimal:
+    """Округлить до копеек по правилу «половина вверх»."""
+    return x.quantize(TWO, ROUND_HALF_UP)
 
 
-def load_json(path: Path) -> dict:
-    """Read JSON file into dict.
-
-    Parameters:
-        path: Полный путь к JSON-файлу.
-
-    Returns:
-        Словарь с данными JSON.
-    """
-    return json.loads(path.read_text(encoding="utf-8"))
+def D(x: object) -> Decimal:
+    return Decimal(str(x))
 
 
-def first_day_of_month(y: int, m: int) -> date:
-    """Вернуть первую дату месяца (YYYY-MM-01)."""
-    return date(y, m, 1)
-
+# ----------------------------------------------------------------------------
+# Справочные функции (используются тестами)
+# ----------------------------------------------------------------------------
 
 def month_add(y: int, m: int, add: int) -> Tuple[int, int]:
-    """Сместить месяц на add и вернуть (год, месяц)."""
+    """Сместить месяц на ``add`` и вернуть (год, месяц)."""
     total = (y * 12 + (m - 1)) + add
-    ny = total // 12
-    nm = total % 12 + 1
-    return ny, nm
+    return total // 12, total % 12 + 1
+
+
+def end_of_month(y: int, m: int) -> date:
+    return date(y, m, monthrange(y, m)[1])
 
 
 def annuity_payment(principal: float, monthly_rate: float, term_months: int) -> float:
-    """Аннуитетный платёж по классической формуле.
-
-    Формула: A = P * r * (1+r)^n / ((1+r)^n - 1), где
-    P — сумма, r — месячная ставка, n — срок в месяцах.
-    """
+    """Аннуитетный платёж: A = P · r(1+r)^n / ((1+r)^n − 1); при r = 0 — P / n."""
     if monthly_rate == 0:
         return principal / term_months
     k = (monthly_rate * (1 + monthly_rate) ** term_months) / ((1 + monthly_rate) ** term_months - 1)
     return principal * k
 
 
+def annuity_payment_decimal(principal: Decimal, monthly_rate: Decimal, term: int) -> Decimal:
+    if monthly_rate == 0:
+        return q(principal / Decimal(term))
+    growth = (Decimal(1) + monthly_rate) ** term
+    return q(principal * monthly_rate * growth / (growth - Decimal(1)))
+
+
+def bucket_for_days(days: int) -> str:
+    """Fact-бакет по числу дней просрочки."""
+    if days <= 0:
+        return "0"
+    if days <= 30:
+        return "1-30"
+    if days <= 60:
+        return "31-60"
+    if days <= 90:
+        return "61-90"
+    return "90+"
+
+
+def worse(a: str, b: str) -> str:
+    return a if ORDER[a] >= ORDER[b] else b
+
+
 def choose_bucket(rng: Random, probs: Dict[str, float]) -> str:
-    """Случайный выбор бакета согласно вероятностям (без нормализации)."""
+    """Выбрать бакет пропорционально весам (нормализация неявная)."""
     total = sum(probs.values())
     if total <= 0:
         return "0"
-    acc = 0.0
     r = rng.random() * total
+    acc = 0.0
     for b, p in probs.items():
         acc += p
         if r <= acc:
@@ -105,285 +140,474 @@ def choose_bucket(rng: Random, probs: Dict[str, float]) -> str:
     return list(probs.keys())[-1]
 
 
-def end_of_month(y: int, m: int) -> date:
-    """Вернуть дату последнего дня месяца."""
-    last_day = monthrange(y, m)[1]
-    return date(y, m, last_day)
+# ----------------------------------------------------------------------------
+# Контекст симуляции
+# ----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MonthDrivers:
+    """Макро и сезонность месяца."""
+
+    rate_cbr: float
+    employment_rate: float
+    macro_index: float
+    k_delinquency: float
 
 
-def simulate(engine: Engine, project_root: Path, batch_id: str, seed: int = 42) -> None:
-    """Основной цикл симуляции операционного факта по всем кредитам.
+@dataclass
+class SimContext:
+    """Всё, что нужно для симуляции одного кредита, без доступа к БД."""
 
-    Считывает настройки/справочники, создаёт таблицу фактов, моделирует помесячные
-    платежи, эйджинг просрочки, cure/default и записывает историю в БД.
-    """
-    logger = logging.getLogger("module2")
-    rng = Random(seed)
+    bucket_priority: str
+    dpd_mode: str
+    escalation_after: int
+    p_cure: Dict[str, float]
+    cure_multiple: Decimal
+    crisis_multiplier: float
+    policy: Dict[str, Tuple[Decimal, Decimal, Decimal, Decimal]]
+    gamma_macro: float
+    migration: Dict[int, Dict[str, Dict[str, float]]]
+    drivers: Dict[Tuple[int, int], MonthDrivers]
+    noise: NoiseSettings
+    recovery: RecoverySettings
+    batch_id: str
+    max_worsen_steps: int = 1
 
-    # DDL: создаём таблицу фактов из SQL файла
-    run_sql_file(engine, project_root / "sql" / "create_fact_tables.sql")
+    def matrix_year(self, year: int) -> Dict[str, Dict[str, float]]:
+        """Матрица года; если года нет — ближайший (при равенстве — более ранний)."""
+        if year in self.migration:
+            return self.migration[year]
+        nearest = min(self.migration, key=lambda y: (abs(y - year), y))
+        return self.migration[nearest]
 
-    # Load refs
-    cfg_dir = project_root / "credit_simulation" / "config"
-    settings = load_settings(cfg_dir / "config.toml")
-    coll = settings.collections
-    bucket_priority = coll.bucket_priority
-    dpd_mode = coll.dpd_mode
-    escalation_after = coll.escalation_after_n_missed_principal
-    p_cure = coll.p_cure_by_bucket
-    typical_cure_multiple = coll.typical_cure_multiple
-    intent_worsen_multiplier_2014_2015 = coll.intent_worsen_multiplier_2014_2015
-    policy = coll.payment_policy_by_bucket
-    migration = load_json(cfg_dir / "migration_matrix.json")
-    products = load_json(cfg_dir / "product_reference.json")
-    noise_ref = load_json(cfg_dir / "noise_reference.json")
-    season_ref = load_json(cfg_dir / "season_reference.json")
+    def month_drivers(self, y: int, m: int) -> MonthDrivers:
+        if (y, m) in self.drivers:
+            return self.drivers[(y, m)]
+        # За пределами сетки — ближайший край
+        keys = sorted(self.drivers)
+        return self.drivers[keys[0]] if (y, m) < keys[0] else self.drivers[keys[-1]]
 
-    # Load loans
-    with engine.begin() as conn:
-        loans = pd.read_sql(
-            text("SELECT loan_id, issue_date, cohort_month, loan_amount, interest_rate, term_months, product_type, season_k_issue, season_k_amount, season_period_name, macro_rate_cbr, macro_employment_rate, macro_unemployment_rate, macro_index, batch_id FROM loan_issue"),
-            conn,
-            parse_dates=["issue_date", "cohort_month"],
+    def worsen_multiplier(self, year: int, drv: MonthDrivers) -> float:
+        k_macro = (1.0 + max(0.0, drv.rate_cbr - 10.0) / 50.0) * (
+            1.0 + 10.0 * self.gamma_macro * max(0.0, 1.0 - drv.macro_index)
         )
+        k_crisis = self.crisis_multiplier if year in (2014, 2015) else 1.0
+        return k_macro * drv.k_delinquency * k_crisis
 
-    if loans.empty:
-        logger.warning("loan_issue пуст — запустите модуль 1 (main.py)")
-        return
+    def migration_probs(self, year: int, from_bucket: str, drv: MonthDrivers) -> Dict[str, float]:
+        """Веса intent-бакетов: ухудшения × k_worsen, не дальше max_worsen_steps ступеней."""
+        row = self.matrix_year(year).get(from_bucket, {from_bucket: 1.0})
+        k = self.worsen_multiplier(year, drv)
+        base = ORDER[from_bucket]
+        limit = BUCKETS[min(len(BUCKETS) - 1, base + self.max_worsen_steps)] if self.max_worsen_steps > 0 else None
+        out: Dict[str, float] = {}
+        for b, p in row.items():
+            w = p * k if ORDER[b] > base else p
+            if limit is not None and ORDER[b] > ORDER[limit]:
+                b = limit
+            out[b] = out.get(b, 0.0) + w
+        return out
 
-    facts: List[dict] = []
 
-    # Настройка точности Decimal
-    getcontext().prec = 28
-    TWO = Decimal("0.01")
+@dataclass(frozen=True)
+class LoanInput:
+    loan_id: int
+    amount: Decimal
+    rate_percent: Decimal
+    term: int
+    start_y: int
+    start_m: int
 
-    def D(x) -> Decimal:
-        return Decimal(str(x))
 
-    for _, row in loans.iterrows():
-        loan_id = int(row["loan_id"])
-        principal: Decimal = D(row["loan_amount"]).quantize(TWO, ROUND_HALF_UP)
-        rate_percent: Decimal = D(row["interest_rate"])  # годовые проценты, например 18.50
-        term = int(row["term_months"])
-        prod_code = str(row["product_type"]) or "consumer_loan"
-        season_factor = float(row["season_k_issue"])  # прокси
-        macro_rate = float(row["macro_rate_cbr"])
-        start_y = int(row["cohort_month"].year)
-        start_m = int(row["cohort_month"].month)
+# ----------------------------------------------------------------------------
+# Симуляция одного кредита
+# ----------------------------------------------------------------------------
 
-        # Месячная ставка как доля
-        monthly_rate: Decimal = (rate_percent / Decimal("100")) / Decimal("12")
-        # Константный аннуитетный платёж на весь срок
-        if monthly_rate == 0:
-            sched_payment_const: Decimal = (principal / Decimal(term)).quantize(TWO, ROUND_HALF_UP)
-        else:
-            r = monthly_rate
-            k = (r * (Decimal(1) + r) ** term) / (((Decimal(1) + r) ** term) - Decimal(1))
-            sched_payment_const = (principal * k).quantize(TWO, ROUND_HALF_UP)
-        mob = 0
-        bucket_for_migration = "0"
-        balance_principal: Decimal = principal
-        overdue_principal: Decimal = Decimal("0")
-        overdue_interest: Decimal = Decimal("0")
-        status = "active"
-        dpd_days = 0
+def simulate_loan(loan: LoanInput, ctx: SimContext, rng: Random) -> List[tuple]:
+    """Смоделировать всю историю кредита и вернуть строки факта (кортежи в порядке FACT_COLUMNS)."""
+    r = loan.rate_percent / Decimal(100) / Decimal(12)
+    A = annuity_payment_decimal(loan.amount, r, loan.term)
+    noise = ctx.noise
+    rec = ctx.recovery
 
-        while mob < term and status == "active" and balance_principal > Decimal("0.01"):
-            cur_y, cur_m = month_add(start_y, start_m, mob)
-            period = end_of_month(cur_y, cur_m)
+    balance = loan.amount          # весь непогашенный основной долг (включая просроченный)
+    ovd_p = ZERO
+    ovd_i = ZERO
+    dpd = 0
+    status = "active"
+    migration_bucket = "0"
+    missed_months = 0
+    ead = ZERO
+    months_since_default = 0
+    arrears: Deque[List] = deque()  # [ордината первого дня месяца возникновения, сумма]
 
-            # Migration: по году (используем фактический прошлый бакет как from)
-            year_key = str(cur_y)
-            yearly = migration.get("yearly", {})
-            base_probs = yearly.get(year_key, {}).get(bucket_for_migration, {"0": 1.0})
-            probs = dict(base_probs)
+    rows: List[tuple] = []
+    mob = 0
+    while True:
+        if mob > loan.term + MAX_EXTRA_MONTHS:
+            raise RuntimeError(f"loan {loan.loan_id}: история не завершилась за {mob} месяцев")
+        y, m = month_add(loan.start_y, loan.start_m, mob)
+        drv = ctx.month_drivers(y, m)
+        days_in_month = monthrange(y, m)[1]
+        month_end = end_of_month(y, m)
+        period = month_end.isoformat()
+        month_end_ord = month_end.toordinal()
+        month_start = month_end_ord - days_in_month + 1
 
-            # Season impact (простая мультипликативная корректировка)
-            probs = {b: p * season_factor for b, p in probs.items()}
+        paid_p = ZERO
+        paid_i = ZERO
+        recovery_amount = ZERO
+        wo_p = ZERO
+        wo_i = ZERO
+        interest = ZERO
+        sched_payment = ZERO
 
-            # Macro impact: рост ставки ЦБ повышает шанс ухудшения статуса
-            worsen = ["1-30", "31-60", "61-90", "90+"]
-            for b in worsen:
-                if b in probs:
-                    probs[b] *= (1.0 + max(0.0, (macro_rate - 10.0)) / 50.0)
-            # Ослабляем ухудшения в 2014–2015
-            if cur_y in (2014, 2015):
-                for b in worsen:
-                    if b in probs:
-                        probs[b] *= intent_worsen_multiplier_2014_2015
-
-            # Расчет платежа и аллокация (на конец месяца)
-            interest_scheduled: Decimal = (balance_principal * monthly_rate).quantize(TWO, ROUND_HALF_UP)
-            scheduled_principal: Decimal = max(Decimal("0"), min(balance_principal, (sched_payment_const - interest_scheduled)))
-
-            # Noise scenarios (упрощённо)
-            if rng.random() < noise_ref["noise"]["full_early_repay_prob"]:
-                intent_bucket = "0"
-                scenario = "early_repay"
-                actual: Decimal = balance_principal + overdue_principal + overdue_interest + interest_scheduled
-                paid_oi = overdue_interest
-                paid_is = interest_scheduled
-                paid_op = overdue_principal
-                paid_sp = balance_principal
-                overdue_interest = Decimal("0")
-                overdue_principal = Decimal("0")
-                balance_principal = Decimal("0")
-                status = "repaid"
+        # ------------------------------------------------------------------
+        # Фаза взыскания после дефолта
+        # ------------------------------------------------------------------
+        if status == "default":
+            months_since_default += 1
+            ovd_p = balance  # после дефолта весь долг к оплате
+            outstanding = balance + ovd_i
+            share = D(rec.monthly_recovery_curve[months_since_default - 1])
+            mult = D(round(rng.uniform(*rec.noise_range), 6))
+            recovery_amount = min(outstanding, q(ead * share * mult))
+            paid_i = min(recovery_amount, ovd_i)
+            ovd_i -= paid_i
+            paid_p = recovery_amount - paid_i
+            balance -= paid_p
+            ovd_p = balance
+            dpd += days_in_month
+            if balance + ovd_i <= EPS:
+                status, scenario = "repaid", "recovery"
+                wo_p, wo_i = balance, ovd_i
+                balance = ovd_p = ovd_i = ZERO
+            elif months_since_default >= rec.write_off_after_months:
+                status, scenario = "written_off", "write_off"
+                wo_p, wo_i = balance, ovd_i
+                balance = ovd_p = ovd_i = ZERO
             else:
-                intent_bucket = choose_bucket(rng, probs)
-                scenario = "base"
-
-                # Политика оплаты по бакету из конфига (fallback по умолчанию)
-                policy_vec = policy.get(intent_bucket)
-                if policy_vec and len(policy_vec) == 4:
-                    frac_oi, frac_is, frac_op, frac_sp = [Decimal(str(x)) for x in policy_vec]
-                else:
-                    if intent_bucket == "0":
-                        frac_oi, frac_is, frac_op, frac_sp = Decimal("1"), Decimal("1"), Decimal("1"), Decimal("1")
-                    elif intent_bucket == "1-30":
-                        frac_oi, frac_is, frac_op, frac_sp = Decimal("1"), Decimal("1"), Decimal("0"), Decimal("0")
-                    elif intent_bucket == "31-60":
-                        frac_oi, frac_is, frac_op, frac_sp = Decimal("0.5"), Decimal("0"), Decimal("0"), Decimal("0")
-                    else:
-                        frac_oi, frac_is, frac_op, frac_sp = Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")
-
-                due_total: Decimal = overdue_interest + interest_scheduled + overdue_principal + scheduled_principal
-                target_pay = (overdue_interest * frac_oi + interest_scheduled * frac_is +
-                              overdue_principal * frac_op + scheduled_principal * frac_sp)
-                actual: Decimal = min(due_total, target_pay.quantize(TWO, ROUND_HALF_UP))
-
-                # Аллокация платежа: проценты (overdue -> текущие) -> проср. осн. -> текущее осн.
-                pay_left = actual
-                paid_oi = min(pay_left, overdue_interest); pay_left -= paid_oi
-                paid_is = min(pay_left, interest_scheduled); pay_left -= paid_is
-                paid_op = min(pay_left, overdue_principal); pay_left -= paid_op
-                paid_sp = min(pay_left, scheduled_principal); pay_left -= paid_sp
-
-                # Обновляем просрочки
-                overdue_interest = max(Decimal("0"), overdue_interest - paid_oi)
-                interest_unpaid = max(Decimal("0"), interest_scheduled - paid_is)
-                overdue_interest += interest_unpaid
-
-                overdue_principal = max(Decimal("0"), overdue_principal - paid_op)
-                scheduled_principal_unpaid = max(Decimal("0"), scheduled_principal - paid_sp)
-                overdue_principal += scheduled_principal_unpaid
-
-                # Обновляем основной долг
-                principal_paid_total = paid_op + paid_sp
-                balance_principal = max(Decimal("0"), balance_principal - principal_paid_total)
-
-            # Cure: вероятность и размер (сверху базового платежа поведения)
-            if (overdue_principal > 0 or overdue_interest > 0) and intent_bucket != "0":
-                prob = float(p_cure.get(intent_bucket, 0.0))
-                if rng.random() < prob:
-                    extra = (sched_payment_const * Decimal(str(typical_cure_multiple))).quantize(TWO, ROUND_HALF_UP)
-                    pay_left = extra
-                    paid_oi = min(pay_left, overdue_interest); pay_left -= paid_oi; overdue_interest -= paid_oi
-                    paid_op = min(pay_left, overdue_principal); pay_left -= paid_op; overdue_principal -= paid_op
-                    if pay_left > 0:
-                        paid_is = min(pay_left, interest_scheduled); pay_left -= paid_is
-                        paid_sp = min(pay_left, scheduled_principal); pay_left -= paid_sp
-                        # отражаем доп.платёж в actual
-                        actual += (extra - pay_left)
-
-            # DPD-эйджинг по самой старой копейке
-            fact_bucket = "0"
-            if overdue_principal > 0 or overdue_interest > 0:
-                days_in_month = monthrange(cur_y, cur_m)[1]
-                dpd_days += days_in_month
-                if dpd_days <= 30:
-                    fact_bucket = "1-30"
-                elif dpd_days <= 60:
-                    fact_bucket = "31-60"
-                elif dpd_days <= 90:
-                    fact_bucket = "61-90"
-                else:
-                    fact_bucket = "90+"
-            else:
-                dpd_days = 0
-                fact_bucket = "0"
-
-            # Эскалация при пропусках principal
-            missed_principal = (scheduled_principal - paid_sp) > 0
-            if missed_principal:
-                miss_count = 1
-            else:
-                miss_count = 0
-
-            # Финальный бакет: приоритет по правилу
-            order = {"0": 0, "1-30": 1, "31-60": 2, "61-90": 3, "90+": 4}
-            if bucket_priority == "intent":
-                final_bucket = intent_bucket
-            elif bucket_priority == "fact":
-                final_bucket = fact_bucket
-            else:
-                final_bucket = intent_bucket if order[intent_bucket] > order[fact_bucket] else fact_bucket
-
-            if final_bucket == "0":
-                dpd_days = 0
-            else:
-                # Приоритет age_oldest: не ограничиваем верхней границей бакета
-                pass
-            overdue_days = dpd_days
-
-            # Правило дефолта: если бакет 90+
-            if final_bucket == "90+" and status == "active":
-                status = "default"
-
-            facts.append(
-                {
-                    "loan_id": loan_id,
-                    "period_month": period.strftime("%Y-%m-%d"),
-                    "MOB": mob,
-                    "DPD_bucket": final_bucket,
-                    "overdue_days": overdue_days,
-                    "balance_principal": float(balance_principal.quantize(TWO, ROUND_HALF_UP)),
-                    "overdue_principal": float(overdue_principal.quantize(TWO, ROUND_HALF_UP)),
-                    "interest_scheduled": float(interest_scheduled.quantize(TWO, ROUND_HALF_UP)),
-                    "overdue_interest": float(overdue_interest.quantize(TWO, ROUND_HALF_UP)),
-                    "scheduled_payment": float(sched_payment_const.quantize(TWO, ROUND_HALF_UP)),
-                    "actual_payment": float(actual.quantize(TWO, ROUND_HALF_UP)),
-                    "status": status,
-                    "migration_scenario": scenario,
-                    "batch_id": batch_id,
-                }
-            )
-
-            # Обновляем бакет для подачи в матрицу на следующий месяц
-            bucket_for_migration = final_bucket
+                scenario = "recovery"
+            rows.append(_row(loan, ctx, period, mob, "90+", dpd, balance, ovd_p, ZERO, ovd_i, ZERO,
+                             recovery_amount, paid_p, paid_i, recovery_amount, wo_p, wo_i, status,
+                             scenario, drv))
+            if status != "default":
+                break
             mob += 1
+            continue
 
-    # Batch insert
-    if facts:
-        df_facts = pd.DataFrame(facts)
-        with engine.begin() as conn:
-            df_facts.to_sql("credit_fact_history", conn, if_exists="append", index=False)
+        # ------------------------------------------------------------------
+        # Активный кредит: плановая фаза или после срока
+        # ------------------------------------------------------------------
+        in_schedule = mob < loan.term
+        interest = q(balance * r)
+        if in_schedule:
+            sched_payment = A
+            not_due = balance - ovd_p
+            if mob == loan.term - 1:
+                sched_p = not_due
+            else:
+                sched_p = max(ZERO, min(not_due, A - interest))
+            scenario = "base"
+        else:
+            sched_p = ZERO
+            scenario = "post_maturity"
+
+        # 1. Полное досрочное погашение
+        if rng.random() < noise.full_early_repay_prob:
+            paid_i = ovd_i + interest
+            paid_p = balance
+            balance = ovd_p = ovd_i = ZERO
+            rows.append(_row(loan, ctx, period, mob, "0", 0, balance, ovd_p, interest, ovd_i,
+                             sched_payment, paid_p + paid_i, paid_p, paid_i, ZERO, ZERO, ZERO,
+                             "repaid", "early_repay", drv))
+            break
+
+        # 2. Intent-бакет: скачок в тяжёлую просрочку или матрица
+        jump_p = noise.jump_to_delinquency_prob * (noise.shock_multiplier if drv.rate_cbr >= 12.0 else 1.0)
+        if rng.random() < jump_p and ORDER[migration_bucket] < ORDER["61-90"]:
+            intent = "61-90"
+            scenario = "jump"
+        else:
+            intent = choose_bucket(rng, ctx.migration_probs(y, migration_bucket, drv))
+
+        no_debt_at_start = ovd_p == 0 and ovd_i == 0
+        tech_delay = False
+        if intent == "0" and no_debt_at_start and rng.random() < noise.tech_delay_prob:
+            tech_delay = True
+            scenario = "tech_delay"
+
+        # 3. Базовый платёж по политике intent-бакета
+        if tech_delay:
+            f_oi = f_is = f_op = f_sp = ZERO
+        else:
+            f_oi, f_is, f_op, f_sp = ctx.policy[intent]
+        due_total = ovd_i + interest + ovd_p + sched_p
+        target = q(ovd_i * f_oi + interest * f_is + ovd_p * f_op + sched_p * f_sp)
+        pay_left = min(due_total, target)
+
+        x_oi = min(pay_left, ovd_i); pay_left -= x_oi
+        x_is = min(pay_left, interest); pay_left -= x_is
+        x_op = min(pay_left, ovd_p); pay_left -= x_op
+        x_sp = min(pay_left, sched_p); pay_left -= x_sp
+        paid_i += x_oi + x_is
+        paid_p += x_op + x_sp
+        ovd_i += interest - x_is - x_oi
+        ovd_p += sched_p - x_sp - x_op
+        balance -= paid_p
+        _arrears_pay(arrears, x_oi + x_op)
+        _arrears_add(arrears, month_start, (interest - x_is) + (sched_p - x_sp))
+
+        # 4. Частичное досрочное погашение
+        if (intent == "0" and not tech_delay and in_schedule and scenario == "base"
+                and balance - ovd_p > 0 and rng.random() < noise.partial_repay_prob):
+            share = D(round(rng.uniform(*noise.partial_repay_share), 6))
+            extra = min(balance - ovd_p, q((balance - ovd_p) * share))
+            balance -= extra
+            paid_p += extra
+            scenario = "partial_repay"
+
+        # 5. Cure: сверхплатёж в пределах просрочки
+        if (ovd_p > 0 or ovd_i > 0) and intent != "0" and not tech_delay:
+            if rng.random() < ctx.p_cure.get(intent, 0.0):
+                extra = min(q(A * ctx.cure_multiple), ovd_i + ovd_p)
+                x = min(extra, ovd_i); ovd_i -= x; paid_i += x
+                x = extra - x; ovd_p -= x; balance -= x; paid_p += x
+                _arrears_pay(arrears, extra)
+
+        actual = paid_p + paid_i
+
+        # 6. Возраст просрочки (FIFO по месяцам возникновения) и итоговый бакет
+        has_debt = ovd_p > 0 or ovd_i > 0
+        if not has_debt:
+            arrears.clear()
+        if tech_delay:
+            lo, hi = noise.tech_delay_days
+            dpd = rng.randint(lo, hi)
+        elif has_debt and arrears:
+            dpd = month_end_ord - arrears[0][0] + 1
+        else:
+            dpd = 0
+        fact_bucket = bucket_for_days(dpd)
+
+        if ctx.bucket_priority == "intent":
+            final = intent
+        elif ctx.bucket_priority == "fact":
+            final = fact_bucket
+        else:
+            final = worse(intent, fact_bucket)
+        if tech_delay:
+            final = worse(final, "1-30")
+
+        missed_months = missed_months + 1 if ovd_p > 0 else 0
+        if ctx.escalation_after > 0 and missed_months >= ctx.escalation_after:
+            final = worse(final, bucket_for_days(30 * missed_months))
+
+        if not in_schedule:
+            final = worse(final, fact_bucket)  # после срока весь долг к оплате: бакет не лучше факта
+
+        cleared = balance <= EPS and not has_debt
+        if cleared:
+            final = "0"
+        if final == "0":
+            dpd = 0
+        else:
+            dpd = max(dpd, LOWER_DAYS[final])
+            upper = UPPER_DAYS[final]
+            if ctx.dpd_mode == "cap_to_bucket" and in_schedule and upper is not None and dpd > upper:
+                dpd = upper
+
+        # 7. Статус
+        if cleared:
+            status = "repaid"
+            if balance != 0:  # копеечный хвост после округлений
+                paid_p += balance
+                actual += balance
+                balance = ZERO
+        elif final == "90+":
+            status = "default"
+            ead = balance + ovd_i
+            months_since_default = 0
+
+        rows.append(_row(loan, ctx, period, mob, final, dpd, balance, ovd_p, interest, ovd_i,
+                         sched_payment, actual, paid_p, paid_i, ZERO, ZERO, ZERO, status, scenario, drv))
+        if status == "repaid":
+            break
+        migration_bucket = "0" if tech_delay else final
+        mob += 1
+
+    return rows
 
 
-def main() -> None:
-    """CLI-обёртка: читает строку подключения, применяет базовый DDL и запускает симуляцию."""
+def _arrears_add(arrears: Deque[List], month_start_ord: int, amount: Decimal) -> None:
+    if amount > 0:
+        arrears.append([month_start_ord, amount])
+
+
+def _arrears_pay(arrears: Deque[List], amount: Decimal) -> None:
+    """Погасить просрочку, начиная с самых старых сумм."""
+    while amount > 0 and arrears:
+        head = arrears[0]
+        if head[1] <= amount:
+            amount -= head[1]
+            arrears.popleft()
+        else:
+            head[1] -= amount
+            amount = ZERO
+
+
+def _row(loan: LoanInput, ctx: SimContext, period: str, mob: int, bucket: str, dpd: int,
+         balance: Decimal, ovd_p: Decimal, interest: Decimal, ovd_i: Decimal, sched_payment: Decimal,
+         actual: Decimal, paid_p: Decimal, paid_i: Decimal, recovery: Decimal, wo_p: Decimal,
+         wo_i: Decimal, status: str, scenario: str, drv: MonthDrivers) -> tuple:
+    return (
+        loan.loan_id, period, mob, bucket, int(dpd),
+        float(q(balance)), float(q(ovd_p)), float(q(interest)), float(q(ovd_i)),
+        float(q(sched_payment)), float(q(actual)), float(q(paid_p)), float(q(paid_i)),
+        float(q(recovery)), float(q(wo_p)), float(q(wo_i)),
+        status, scenario, round(drv.rate_cbr, 2), round(drv.employment_rate, 2),
+        round(drv.k_delinquency, 2), ctx.batch_id,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Сборка контекста и прогон портфеля
+# ----------------------------------------------------------------------------
+
+def build_context(project_root: Path, batch_id: str, settings: Optional[AppSettings] = None,
+                  horizon_end_year: int = 2035) -> SimContext:
+    """Загрузить конфиг и справочники и собрать контекст симуляции."""
+    cfg_dir = project_root / "credit_simulation" / "config"
+    settings = settings or load_settings(cfg_dir / "config.toml")
+    coll = settings.collections
+
+    anchors = load_macro_reference(cfg_dir / "macro_reference.json")
+    seasons = load_season_reference(cfg_dir / "season_reference.json")
+    start_year = settings.simulation.start_year
+    monthly = interpolate_monthly_macro(anchors, start_year, horizon_end_year)
+    drivers: Dict[Tuple[int, int], MonthDrivers] = {}
+    for y in range(start_year, horizon_end_year + 1):
+        for m in range(1, 13):
+            mp = monthly[month_key(y, m)]
+            season = get_seasonal_params(seasons, date(y, m, 1))
+            drivers[(y, m)] = MonthDrivers(mp.rate_cbr, mp.employment_rate, mp.macro_index, season.k_delinquency)
+
+    policy = {b: tuple(Decimal(str(v)) for v in vec) for b, vec in coll.payment_policy_by_bucket.items()}
+    for b in BUCKETS:
+        policy.setdefault(b, (Decimal(0),) * 4)  # type: ignore[arg-type]
+
+    return SimContext(
+        bucket_priority=coll.bucket_priority,
+        dpd_mode=coll.dpd_mode,
+        escalation_after=coll.escalation_after_n_missed_principal,
+        p_cure=dict(coll.p_cure_by_bucket),
+        cure_multiple=D(coll.typical_cure_multiple),
+        crisis_multiplier=coll.intent_worsen_multiplier_2014_2015,
+        policy=policy,  # type: ignore[arg-type]
+        gamma_macro=settings.sensitivity.gamma_macro,
+        migration=load_migration_matrix(cfg_dir / "migration_matrix.json"),
+        drivers=drivers,
+        noise=load_noise(cfg_dir / "noise_reference.json"),
+        recovery=load_recovery(cfg_dir / "recovery_reference.json"),
+        batch_id=batch_id,
+        max_worsen_steps=coll.max_worsen_steps_per_month,
+    )
+
+
+def loan_rng(seed: int, loan_id: int) -> Random:
+    """Свой генератор на кредит: результат не зависит от порядка и числа процессов."""
+    return Random(seed * 1_000_003 + loan_id)
+
+
+def load_loans(engine: Engine) -> List[LoanInput]:
+    with engine.begin() as conn:
+        rows = conn.execute(text(
+            "SELECT loan_id, loan_amount, interest_rate, term_months, cohort_month FROM loan_issue ORDER BY loan_id"
+        )).all()
+    loans = []
+    for loan_id, amount, rate, term, cohort in rows:
+        cy, cm = int(str(cohort)[:4]), int(str(cohort)[5:7])
+        loans.append(LoanInput(int(loan_id), q(D(amount)), D(rate), int(term), cy, cm))
+    return loans
+
+
+_WORKER_CTX: Optional[SimContext] = None
+_WORKER_SEED = 0
+
+
+def _init_worker(ctx: SimContext, seed: int) -> None:
+    global _WORKER_CTX, _WORKER_SEED
+    _WORKER_CTX, _WORKER_SEED = ctx, seed
+
+
+def _simulate_chunk(loans: Sequence[LoanInput]) -> List[tuple]:
+    assert _WORKER_CTX is not None
+    out: List[tuple] = []
+    for loan in loans:
+        out.extend(simulate_loan(loan, _WORKER_CTX, loan_rng(_WORKER_SEED, loan.loan_id)))
+    return out
+
+
+def _chunks(seq: Sequence[LoanInput], size: int) -> Iterable[Sequence[LoanInput]]:
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def insert_rows(engine: Engine, rows: List[tuple]) -> None:
+    if not rows:
+        return
+    cols = ", ".join(FACT_COLUMNS)
+    placeholders = ", ".join("?" for _ in FACT_COLUMNS)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"INSERT INTO credit_fact_history ({cols}) VALUES ({placeholders})", rows)
+
+
+def simulate(engine: Engine, project_root: Path, batch_id: str = "module2", seed: int = 42,
+             workers: int = 1, chunk_size: int = 2000) -> int:
+    """Пересоздать ``credit_fact_history`` и заполнить её по всем кредитам. Возвращает число строк."""
+    logger = logging.getLogger("module2")
+    run_sql_file(engine, project_root / "sql" / "create_fact_tables.sql")
+    ctx = build_context(project_root, batch_id)
+
+    loans = load_loans(engine)
+    if not loans:
+        logger.warning("loan_issue пуст — запустите модуль 1 (python -m credit_simulation.src.main)")
+        return 0
+
+    t0 = time.perf_counter()
+    total = 0
+    chunks = list(_chunks(loans, chunk_size))
+    if workers <= 1:
+        _init_worker(ctx, seed)
+        for ch in chunks:
+            rows = _simulate_chunk(ch)
+            insert_rows(engine, rows)
+            total += len(rows)
+    else:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(ctx, seed)) as pool:
+            for rows in pool.map(_simulate_chunk, chunks):
+                insert_rows(engine, rows)
+                total += len(rows)
+    logger.info("Смоделировано %d кредитов, %d строк факта за %.1f с (workers=%d)",
+                len(loans), total, time.perf_counter() - t0, workers)
+    return total
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Модуль 2: операционный факт по кредитам")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch-id", default="module2")
+    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
+                        help="Число процессов (результат от него не зависит)")
+    args = parser.parse_args(argv)
+
     project_root = get_project_root(Path(__file__).resolve())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-
-    # Reuse existing DB connection string from config
-    cfg_path = project_root / "credit_simulation" / "config" / "config.toml"
-    cfg_text = cfg_path.read_text(encoding="utf-8")
-    conn_str = None
-    for line in cfg_text.splitlines():
-        if line.strip().startswith("connection_string"):
-            conn_str = line.split("=", 1)[1].strip().strip('"')
-            break
-    if not conn_str:
-        raise RuntimeError("connection_string not found in config.toml")
-
-    engine = get_engine(conn_str)
-    # Ensure base DDL applied (loan_issue, refs)
+    settings = load_settings(project_root / "credit_simulation" / "config" / "config.toml")
+    engine = get_engine(settings.database.connection_string)
     run_ddl_sqlite(engine, project_root)
-
-    simulate(engine, project_root, batch_id="module2")
+    simulate(engine, project_root, batch_id=args.batch_id, seed=args.seed, workers=args.workers)
 
 
 if __name__ == "__main__":
     main()
-
-

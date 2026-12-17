@@ -1,38 +1,64 @@
+"""Pydantic-модели конфигурации и справочников (Pydantic v1).
+
+Требования к валидации — спека ``data-storage`` (openspec).
+"""
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+import json
+from pathlib import Path
+from typing import Dict, List, Literal, Tuple
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, root_validator, validator
+
+BUCKETS = ("0", "1-30", "31-60", "61-90", "90+")
 
 
-class PaymentPolicy(BaseModel):
-    bucket: str
-    fractions: List[float] = Field(..., description="[overdue_interest, interest_scheduled, overdue_principal, scheduled_principal]")
-
-    @validator("fractions")
-    def four_nonneg(cls, v: List[float]) -> List[float]:
-        if len(v) != 4:
-            raise ValueError("fractions must have 4 elements")
-        if any(x < 0 for x in v):
-            raise ValueError("fractions must be non-negative")
-        return v
+def _check_bucket_keys(v: Dict[str, object], what: str) -> None:
+    unknown = set(v) - set(BUCKETS)
+    if unknown:
+        raise ValueError(f"{what}: неизвестные бакеты {sorted(unknown)}; допустимы {list(BUCKETS)}")
 
 
 class CollectionsSettings(BaseModel):
-    bucket_priority: str = Field("max")
-    dpd_mode: str = Field("age_oldest")
+    bucket_priority: Literal["fact", "max", "intent"] = "max"
+    dpd_mode: Literal["age_oldest", "cap_to_bucket"] = "age_oldest"
     escalation_after_n_missed_principal: int = Field(3, ge=0)
     p_cure_by_bucket: Dict[str, float]
-    typical_cure_multiple: float
-    intent_worsen_multiplier_2014_2015: float = 0.85
+    typical_cure_multiple: float = Field(..., ge=0)
+    intent_worsen_multiplier_2014_2015: float = Field(1.0, gt=0)
+    max_worsen_steps_per_month: int = Field(1, ge=0)
     payment_policy_by_bucket: Dict[str, List[float]]
+
+    @validator("p_cure_by_bucket")
+    def cure_probs(cls, v: Dict[str, float]) -> Dict[str, float]:
+        _check_bucket_keys(v, "p_cure_by_bucket")
+        for b, p in v.items():
+            if not 0.0 <= p <= 1.0:
+                raise ValueError(f"p_cure_by_bucket[{b}] = {p} вне [0, 1]")
+        return v
+
+    @validator("payment_policy_by_bucket")
+    def policies(cls, v: Dict[str, List[float]]) -> Dict[str, List[float]]:
+        _check_bucket_keys(v, "payment_policy_by_bucket")
+        for b, fr in v.items():
+            if len(fr) != 4:
+                raise ValueError(f"payment_policy_by_bucket[{b}]: нужно 4 доли, получено {len(fr)}")
+            if any(not 0.0 <= x <= 1.0 for x in fr):
+                raise ValueError(f"payment_policy_by_bucket[{b}]: доли должны быть в [0, 1]")
+        return v
 
 
 class SimulationSettings(BaseModel):
     start_year: int
     end_year: int
-    base_monthly_issuance: int
+    base_monthly_issuance: int = Field(..., ge=0)
     random_seed: int
+
+    @root_validator(skip_on_failure=True)
+    def years(cls, values: dict) -> dict:
+        if values["start_year"] > values["end_year"]:
+            raise ValueError("start_year must be <= end_year")
+        return values
 
 
 class LoanParameters(BaseModel):
@@ -47,7 +73,7 @@ class LoanParameters(BaseModel):
 class Sensitivity(BaseModel):
     alpha_rate: float
     beta_employment: float
-    gamma_macro: float
+    gamma_macro: float = Field(..., ge=0)
 
 
 class DatabaseSettings(BaseModel):
@@ -63,3 +89,92 @@ class AppSettings(BaseModel):
     collections: CollectionsSettings
 
 
+# ----------------------------------------------------------------------------
+# Справочники модуля 2
+# ----------------------------------------------------------------------------
+
+def _prob(v: float, name: str) -> float:
+    if not 0.0 <= v <= 1.0:
+        raise ValueError(f"{name} = {v} вне [0, 1]")
+    return v
+
+
+class NoiseSettings(BaseModel):
+    """noise_reference.json → ключ ``noise``."""
+
+    tech_delay_prob: float
+    tech_delay_days: Tuple[int, int]
+    jump_to_delinquency_prob: float
+    full_early_repay_prob: float
+    partial_repay_prob: float
+    partial_repay_share: Tuple[float, float] = (0.05, 0.30)
+    shock_multiplier: float = Field(1.0, ge=1.0)
+
+    @validator("tech_delay_prob", "jump_to_delinquency_prob", "full_early_repay_prob", "partial_repay_prob")
+    def probs(cls, v: float, field) -> float:  # type: ignore[no-untyped-def]
+        return _prob(v, field.name)
+
+    @validator("tech_delay_days")
+    def delay_days(cls, v: Tuple[int, int]) -> Tuple[int, int]:
+        lo, hi = v
+        if not 1 <= lo <= hi <= 30:
+            raise ValueError("tech_delay_days: нужно 1 <= min <= max <= 30")
+        return v
+
+    @validator("partial_repay_share")
+    def share(cls, v: Tuple[float, float]) -> Tuple[float, float]:
+        lo, hi = v
+        if not 0.0 < lo <= hi <= 1.0:
+            raise ValueError("partial_repay_share: нужно 0 < min <= max <= 1")
+        return v
+
+
+class RecoverySettings(BaseModel):
+    """recovery_reference.json."""
+
+    write_off_after_months: int = Field(..., ge=1)
+    monthly_recovery_curve: List[float]
+    noise_range: Tuple[float, float] = (1.0, 1.0)
+
+    @validator("monthly_recovery_curve", each_item=True)
+    def curve_items(cls, v: float) -> float:
+        return _prob(v, "monthly_recovery_curve[i]")
+
+    @validator("noise_range")
+    def noise(cls, v: Tuple[float, float]) -> Tuple[float, float]:
+        lo, hi = v
+        if not 0.0 <= lo <= hi:
+            raise ValueError("noise_range: нужно 0 <= min <= max")
+        return v
+
+    @root_validator(skip_on_failure=True)
+    def curve_len(cls, values: dict) -> dict:
+        n, curve = values["write_off_after_months"], values["monthly_recovery_curve"]
+        if len(curve) != n:
+            raise ValueError(f"monthly_recovery_curve: длина {len(curve)} != write_off_after_months {n}")
+        return values
+
+
+def load_noise(path: Path) -> NoiseSettings:
+    return NoiseSettings(**json.loads(path.read_text(encoding="utf-8"))["noise"])
+
+
+def load_recovery(path: Path) -> RecoverySettings:
+    return RecoverySettings(**json.loads(path.read_text(encoding="utf-8")))
+
+
+def load_migration_matrix(path: Path) -> Dict[int, Dict[str, Dict[str, float]]]:
+    """Прочитать матрицы миграций по годам и проверить, что строки — распределения."""
+    raw = json.loads(path.read_text(encoding="utf-8"))["yearly"]
+    out: Dict[int, Dict[str, Dict[str, float]]] = {}
+    for year, rows in raw.items():
+        _check_bucket_keys(rows, f"migration_matrix[{year}]")
+        for frm, row in rows.items():
+            _check_bucket_keys(row, f"migration_matrix[{year}][{frm}]")
+            total = sum(row.values())
+            if any(p < 0 for p in row.values()) or abs(total - 1.0) > 1e-6:
+                raise ValueError(f"migration_matrix[{year}][{frm}]: вероятности должны быть >= 0 и в сумме 1 (сейчас {total})")
+        out[int(year)] = rows
+    if not out:
+        raise ValueError("migration_matrix: нет ни одного года")
+    return out

@@ -1,0 +1,145 @@
+"""Тесты модуля NCL на синтетическом факте (спека ncl-cost-of-risk)."""
+import pandas as pd
+import pytest
+
+from credit_simulation.src import ncl
+
+
+def row(loan_id, ym, mob, bucket="0", status="active", bal=1000.0, oi=0.0, days=0,
+        rec=0.0, wo_p=0.0, wo_i=0.0):
+    return dict(loan_id=loan_id, period_month=f"{ym}-28", MOB=mob, DPD_bucket=bucket,
+                overdue_days=days, status=status, balance_principal=bal, overdue_interest=oi,
+                recovery_amount=rec, write_off_principal=wo_p, write_off_interest=wo_i)
+
+
+def months(start_year, start_month, n):
+    out = []
+    y, m = start_year, start_month
+    for _ in range(n):
+        out.append(f"{y}-{m:02d}")
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return out
+
+
+def make_df(rows):
+    return ncl.prepare(pd.DataFrame(rows))
+
+
+def test_pd12_and_lifetime():
+    rows = []
+    # кредит 1: 3 месяца в бакете "0", дефолт на 4-й месяц
+    for i, ym in enumerate(months(2012, 1, 3), start=1):
+        rows.append(row(1, ym, i))
+    rows.append(row(1, "2012-04", 4, bucket="90+", status="default", days=90))
+    # кредит 2: 12 месяцев без просрочки, без дефолта
+    for i, ym in enumerate(months(2012, 1, 12), start=1):
+        rows.append(row(2, ym, i))
+    # кредит 3: 1 строка в "0", дефолт через 14 месяцев (за горизонтом PD12)
+    rows.append(row(3, "2012-01", 1))
+    rows.append(row(3, "2013-03", 15, bucket="90+", status="default", days=90))
+    df = make_df(rows)
+    p = ncl.estimate_parameters(df, "2012-01", "2013-12")
+    assert p.pd_observations["0"] == 16
+    assert p.pd12["0"] == pytest.approx(3 / 16)
+    assert p.pd_lifetime["0"] == pytest.approx(4 / 16)
+    for b in ncl.PERFORMING_BUCKETS:
+        assert p.pd12[b] <= p.pd_lifetime[b]
+
+
+def test_default_month_row_not_counted_in_its_own_pd():
+    rows = [row(1, "2012-01", 1), row(1, "2012-02", 2, bucket="61-90", days=70),
+            row(1, "2012-03", 3, bucket="90+", status="default", days=90)]
+    p = ncl.estimate_parameters(make_df(rows), "2012-01", "2012-12")
+    assert p.pd12["0"] == 1.0 and p.pd12["61-90"] == 1.0
+    assert p.pd_observations["31-60"] == 0
+
+
+def test_recovery_curve_and_lgd():
+    rows = []
+    # два закрытых дефолта с EAD 1000: взыскание 10% и 30% в 1-м месяце, 10% во 2-м
+    for loan, r1 in ((1, 100.0), (2, 300.0)):
+        rows.append(row(loan, "2012-01", 1, bucket="90+", status="default", days=90, bal=1000.0))
+        rows.append(row(loan, "2012-02", 2, bucket="90+", status="default", days=120, bal=1000.0, rec=r1))
+        rows.append(row(loan, "2012-03", 3, bucket="90+", status="written_off", days=150, bal=0.0,
+                        rec=100.0, wo_p=1000.0 - r1 - 100.0))
+    # открытый дефолт — в кривую не входит
+    rows.append(row(3, "2012-01", 1, bucket="90+", status="default", days=90))
+    rows.append(row(3, "2012-02", 2, bucket="90+", status="default", days=120, rec=900.0))
+    p = ncl.estimate_parameters(make_df(rows), "2012-01", "2012-12")
+    assert p.defaults_for_lgd == 2
+    assert p.recovery_curve == pytest.approx([0.2, 0.1])
+    assert p.lgd == pytest.approx(0.7)
+
+
+def params(pd12=0.05, pdl=0.2, curve=(0.25, 0.15)):
+    b = ncl.PERFORMING_BUCKETS
+    return ncl.RiskParameters("2012-01", "2012-12", {k: pd12 for k in b}, {k: pdl for k in b},
+                              {k: 1 for k in b}, list(curve), 1 - sum(curve), 1)
+
+
+def test_stage3_ecl_in_default_month_and_after():
+    rows = [row(1, "2012-01", 1, bucket="90+", status="default", days=90, bal=100_000.0),
+            row(1, "2012-02", 2, bucket="90+", status="default", days=120, bal=100_000.0, rec=25_000.0),
+            row(1, "2012-03", 3, bucket="90+", status="default", days=150, bal=100_000.0, rec=15_000.0),
+            row(1, "2012-04", 4, bucket="90+", status="default", days=180, bal=100_000.0)]
+    df = make_df(rows)
+    e = ncl.compute_ecl(df, params(), ncl.first_defaults(df))
+    assert list(e["stage"]) == [3, 3, 3, 3]
+    assert e["ecl"].tolist() == pytest.approx([60_000.0, 85_000.0, 100_000.0, 100_000.0])
+
+
+def test_stage_assignment_and_performing_ecl():
+    rows = [row(1, "2012-01", 1, bucket="1-30", days=29, bal=1000.0),
+            row(2, "2012-01", 1, bucket="31-60", days=30, bal=1000.0, oi=100.0),
+            row(3, "2012-01", 1, bucket="61-90", status="active", days=95, bal=1000.0)]
+    df = make_df(rows)
+    e = ncl.compute_ecl(df, params(), ncl.first_defaults(df))
+    assert list(e["stage"]) == [1, 2, 3]
+    lgd = 0.6
+    assert e["ecl"].iloc[0] == pytest.approx(0.05 * lgd * 1000)
+    assert e["ecl"].iloc[1] == pytest.approx(0.2 * lgd * 1100)
+    # Stage 3 без дефолта считается как месяц дефолта (k = 0): ECL = LGD × EAD
+    assert e["ecl"].iloc[2] == pytest.approx(lgd * 1000.0)
+
+
+def test_monthly_charge_and_annual_cor():
+    rows = []
+    for i, ym in enumerate(months(2014, 1, 12), start=1):
+        rows.append(row(1, ym, i, bal=10_000_000_000.0))
+    df = make_df(rows)
+    res = ncl.run_ncl(df, "2014-01", "2014-12")
+    m = res["monthly"]
+    assert (m["reserve"] >= 0).all()
+    # резерв не меняется → charge только в первый месяц
+    assert m["provision_charge"].iloc[1:].abs().max() == pytest.approx(0.0)
+    monthly = pd.DataFrame({"period_month": pd.date_range("2014-01-01", periods=12, freq="MS"),
+                            "provision_charge": [100e6] * 12, "write_offs": [0.0] * 12,
+                            "recoveries": [0.0] * 12, "gross": [10e9] * 12,
+                            "new_defaults": [0] * 12, "new_default_ead": [0.0] * 12,
+                            "reserve": [0.0] * 12, "coverage": [0.0] * 12,
+                            "stage3_share": [0.0] * 12, "stage3_coverage": [0.0] * 12})
+    a = ncl.annual_ncl(monthly)
+    assert a["cor"].iloc[0] == pytest.approx(0.12)
+
+
+def test_cli_outputs(tmp_path):
+    from sqlalchemy import create_engine
+    rows = [row(1, ym, i) for i, ym in enumerate(months(2012, 1, 6), start=1)]
+    db = tmp_path / "t.db"
+    engine = create_engine(f"sqlite:///{db}")
+    pd.DataFrame(rows).to_sql("credit_fact_history", engine, index=False)
+    out = tmp_path / "out"
+    ncl.main(["--conn", f"sqlite:///{db}", "--outdir", str(out), "--start", "2012-01", "--end", "2012-12"])
+    assert {p.name for p in out.iterdir()} == {"ncl_monthly.csv", "ncl_annual.csv", "ncl_parameters.json"}
+
+
+def test_cli_empty_fact_creates_nothing(tmp_path):
+    from sqlalchemy import create_engine
+    db = tmp_path / "t.db"
+    engine = create_engine(f"sqlite:///{db}")
+    pd.DataFrame(columns=list(row(1, "2012-01", 1).keys())).to_sql("credit_fact_history", engine, index=False)
+    out = tmp_path / "out"
+    ncl.main(["--conn", f"sqlite:///{db}", "--outdir", str(out)])
+    assert not out.exists()

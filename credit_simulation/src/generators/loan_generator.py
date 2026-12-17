@@ -39,8 +39,11 @@ def calculate_monthly_issuance(
     macro: MacroParams,
     seasonal: SeasonalParams,
     rng: Random,
+    alpha_rate: float,
+    beta_employment: float,
 ) -> int:
-    k_macro = calculate_k_macro(macro, alpha_rate=0.08, beta_employment=0.12)
+    """Количество выдач месяца: base × k_macro(α, β) × k_issue × U(0.9, 1.1)."""
+    k_macro = calculate_k_macro(macro, alpha_rate=alpha_rate, beta_employment=beta_employment)
     k_season = seasonal.k_issue
     k_random = rng.uniform(0.9, 1.1)
     n = int(round(base_monthly_issuance * k_macro * k_season * k_random))
