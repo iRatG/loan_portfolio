@@ -1,10 +1,320 @@
 {
+  "rate_cbr": {
+    "description": "Ставка ЦБ РФ, % годовых. С 16.09.2013 — ключевая ставка; до неё — минимальная процентная ставка аукционов репо на срок 1 неделя (предшественник ключевой ставки, тот же столбец в таблице ЦБ). Ставка рефинансирования не используется: в 2012–2015 гг. она стояла на 8,25% и кризис не отражает.",
+    "monthly_value": "среднее по календарным дням месяца значения, действовавшего в каждый день",
+    "sources": [
+      {
+        "name": "Банк России. Процентные ставки денежно-кредитной политики (по датам изменений), столбцы «Ключевая ставка» и «Аукционы репо на срок 1 неделя»",
+        "url": "https://www.cbr.ru/vfs/hd_base/procstav/ir_chg_mpo/IR_CHG_MPOFull.xlsx"
+      },
+      {
+        "name": "Банк России. Ключевая ставка Банка России",
+        "url": "https://www.cbr.ru/hd_base/KeyRate/?UniDbQuery.Posted=True&UniDbQuery.From=13.09.2013&UniDbQuery.To=31.12.2021"
+      }
+    ],
+    "retrieved": "2026-12-08",
+    "changes": [
+      {
+        "date": "2009-12-28",
+        "value": 6.0,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2010-02-24",
+        "value": 5.75,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2010-03-29",
+        "value": 5.5,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2010-04-30",
+        "value": 5.25,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2010-06-01",
+        "value": 5.0,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2011-02-28",
+        "value": 5.25,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2011-05-03",
+        "value": 5.5,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2011-09-15",
+        "value": 5.25,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2012-09-14",
+        "value": 5.5,
+        "kind": "repo_1w_min"
+      },
+      {
+        "date": "2013-09-16",
+        "value": 5.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2014-03-03",
+        "value": 7.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2014-04-28",
+        "value": 7.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2014-07-28",
+        "value": 8.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2014-11-05",
+        "value": 9.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2014-12-12",
+        "value": 10.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2014-12-16",
+        "value": 17.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2015-02-02",
+        "value": 15.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2015-03-16",
+        "value": 14.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2015-05-05",
+        "value": 12.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2015-06-16",
+        "value": 11.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2015-08-03",
+        "value": 11.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2016-06-14",
+        "value": 10.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2016-09-19",
+        "value": 10.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2017-03-27",
+        "value": 9.75,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2017-05-02",
+        "value": 9.25,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2017-06-19",
+        "value": 9.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2017-09-18",
+        "value": 8.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2017-10-30",
+        "value": 8.25,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2017-12-18",
+        "value": 7.75,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2018-02-12",
+        "value": 7.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2018-03-26",
+        "value": 7.25,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2018-09-17",
+        "value": 7.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2018-12-17",
+        "value": 7.75,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2019-06-17",
+        "value": 7.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2019-07-29",
+        "value": 7.25,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2019-09-09",
+        "value": 7.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2019-10-28",
+        "value": 6.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2019-12-16",
+        "value": 6.25,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2020-02-10",
+        "value": 6.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2020-04-27",
+        "value": 5.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2020-06-22",
+        "value": 4.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2020-07-27",
+        "value": 4.25,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-03-22",
+        "value": 4.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-04-26",
+        "value": 5.0,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-06-15",
+        "value": 5.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-07-26",
+        "value": 6.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-09-13",
+        "value": 6.75,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-10-25",
+        "value": 7.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2021-12-20",
+        "value": 8.5,
+        "kind": "key_rate"
+      },
+      {
+        "date": "2022-01-01",
+        "value": 8.5,
+        "kind": "scenario",
+        "comment": "Сценарий: после 2021-12 ставка остаётся на последнем наблюдённом уровне. Нужен только для хвоста жизни кредитов (recovery до 2035 г.)."
+      }
+    ]
+  },
   "macro_data": [
-    { "year": 2010, "month": 1, "rate_cbr": 7.75, "employment_rate": 92.7, "unemployment_rate": 7.3, "macro_index": 1.00, "source": "ЦБ РФ, Росстат" },
-    { "year": 2011, "month": 1, "rate_cbr": 8.00, "employment_rate": 93.5, "unemployment_rate": 6.5, "macro_index": 1.02, "source": "ЦБ РФ, Росстат" },
-    { "year": 2012, "month": 1, "rate_cbr": 8.25, "employment_rate": 94.5, "unemployment_rate": 5.5, "macro_index": 1.05, "source": "ЦБ РФ, Росстат" },
-    { "year": 2013, "month": 1, "rate_cbr": 8.25, "employment_rate": 94.5, "unemployment_rate": 5.5, "macro_index": 1.03, "source": "ЦБ РФ, Росстат" },
-    { "year": 2014, "month": 1, "rate_cbr": 17.00, "employment_rate": 94.8, "unemployment_rate": 5.2, "macro_index": 0.85, "source": "ЦБ РФ, Росстат" },
-    { "year": 2015, "month": 1, "rate_cbr": 11.00, "employment_rate": 94.4, "unemployment_rate": 5.6, "macro_index": 0.90, "source": "ЦБ РФ, Росстат" }
+    {
+      "year": 2010,
+      "month": 1,
+      "employment_rate": 92.7,
+      "unemployment_rate": 7.3,
+      "macro_index": 1.0,
+      "source": "синтетические годовые якоря (порядок величин — Росстат); значение стоит на январе"
+    },
+    {
+      "year": 2011,
+      "month": 1,
+      "employment_rate": 93.5,
+      "unemployment_rate": 6.5,
+      "macro_index": 1.02,
+      "source": "синтетические годовые якоря (порядок величин — Росстат); значение стоит на январе"
+    },
+    {
+      "year": 2012,
+      "month": 1,
+      "employment_rate": 94.5,
+      "unemployment_rate": 5.5,
+      "macro_index": 1.05,
+      "source": "синтетические годовые якоря (порядок величин — Росстат); значение стоит на январе"
+    },
+    {
+      "year": 2013,
+      "month": 1,
+      "employment_rate": 94.5,
+      "unemployment_rate": 5.5,
+      "macro_index": 1.03,
+      "source": "синтетические годовые якоря (порядок величин — Росстат); значение стоит на январе"
+    },
+    {
+      "year": 2014,
+      "month": 1,
+      "employment_rate": 94.8,
+      "unemployment_rate": 5.2,
+      "macro_index": 0.85,
+      "source": "синтетические годовые якоря (порядок величин — Росстат); значение стоит на январе"
+    },
+    {
+      "year": 2015,
+      "month": 1,
+      "employment_rate": 94.4,
+      "unemployment_rate": 5.6,
+      "macro_index": 0.9,
+      "source": "синтетические годовые якоря (порядок величин — Росстат); значение стоит на январе"
+    }
   ]
 }

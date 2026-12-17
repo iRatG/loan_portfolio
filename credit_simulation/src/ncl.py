@@ -20,7 +20,7 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
-from credit_simulation.src.generators.macro_calculator import interpolate_monthly_macro, load_macro_reference
+from credit_simulation.src.generators.macro_calculator import load_monthly_macro
 from credit_simulation.src.utils.settings import ScenarioSettings, load_ncl_scenarios
 
 PERFORMING_BUCKETS = ["0", "1-30", "31-60", "61-90"]
@@ -210,11 +210,10 @@ def estimate_parameters(df: pd.DataFrame, start: str, end: str, fd: Optional[pd.
 # ----------------------------------------------------------------------------
 
 def load_macro_series(driver: str = "rate_cbr", project_root: Path = PROJECT_ROOT,
-                      end_year: int = 2035) -> pd.Series:
-    """Помесячный ряд макрофактора из macro_reference.json (интерполяция как в модулях 1–2), индекс mi."""
-    anchors = load_macro_reference(project_root / "credit_simulation" / "config" / "macro_reference.json")
-    start_year = int(min(anchors)[:4])
-    monthly = interpolate_monthly_macro(anchors, start_year, end_year)
+                      start_year: int = 2010, end_year: int = 2035) -> pd.Series:
+    """Помесячный ряд макрофактора из macro_reference.json (как в модулях 1–2), индекс mi."""
+    monthly = load_monthly_macro(project_root / "credit_simulation" / "config" / "macro_reference.json",
+                                 start_year, end_year)
     return pd.Series({ym_index(k[:7]): float(getattr(v, driver)) for k, v in monthly.items()}).sort_index()
 
 

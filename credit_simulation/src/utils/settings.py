@@ -79,6 +79,7 @@ class LoanParameters(BaseModel):
     min_term_months: int
     max_term_months: int
     avg_term_months: int
+    rate_margin: float = Field(0.05, ge=0.0, le=0.5)
 
 
 class Sensitivity(BaseModel):

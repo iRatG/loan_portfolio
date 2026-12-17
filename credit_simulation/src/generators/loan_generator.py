@@ -23,6 +23,7 @@ class LoanParamsCfg:
     avg_term_months: int
     min_term_months: int
     max_term_months: int
+    rate_margin: float = 0.05  # маржа над ставкой ЦБ, доля
 
 
 def first_day_of_month(dt: date) -> date:
@@ -56,9 +57,9 @@ def calculate_loan_amount(cfg: LoanParamsCfg, seasonal: SeasonalParams, rng: Ran
     return float(max(cfg.min_amount, min(cfg.max_amount, amount)))
 
 
-def calculate_interest_rate(macro: MacroParams, rng: Random) -> float:
-    margin_base = 0.05
-    rate = macro.rate_cbr / 100.0 + margin_base + rng.normalvariate(0.0, 0.02)
+def calculate_interest_rate(macro: MacroParams, rng: Random, margin: float = 0.05) -> float:
+    """Годовая ставка кредита (доля): ставка ЦБ + маржа + шум N(0; 0.02), не ниже нуля."""
+    rate = macro.rate_cbr / 100.0 + margin + rng.normalvariate(0.0, 0.02)
     return float(max(0.0, rate))
 
 
@@ -92,7 +93,7 @@ def generate_loans_for_month(
     loans: List[Dict] = []
     for dt in issue_dates:
         amount = calculate_loan_amount(cfg, seasonal, rng)
-        rate = calculate_interest_rate(macro, rng)
+        rate = calculate_interest_rate(macro, rng, cfg.rate_margin)
         term = calculate_term_months(cfg, rng)
         loans.append(
             {

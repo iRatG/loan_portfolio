@@ -17,7 +17,7 @@ from credit_simulation.src import module2_simulator as m2
 from credit_simulation.src.database.connection import get_engine, run_ddl_sqlite
 from credit_simulation.src.database.models import delete_batch
 from credit_simulation.src.generators.loan_generator import (
-    LoanParamsCfg, calculate_monthly_issuance, generate_loans_for_month, save_loans_to_db)
+    LoanParamsCfg, calculate_interest_rate, calculate_monthly_issuance, generate_loans_for_month, save_loans_to_db)
 from credit_simulation.src.generators.macro_calculator import MacroParams, SeasonalParams
 from credit_simulation.src.utils.config_loader import get_project_root
 from credit_simulation.src.utils.settings import AppSettings, RecoverySettings, load_migration_matrix
@@ -143,6 +143,25 @@ def test_issuance_uses_alpha_from_config():
     low = calculate_monthly_issuance(1000, macro, season, Random(1), alpha_rate=0.08, beta_employment=0.12)
     high = calculate_monthly_issuance(1000, macro, season, Random(1), alpha_rate=0.16, beta_employment=0.12)
     assert high < low
+
+
+class ZeroNoise(Random):
+    def normalvariate(self, mu=0.0, sigma=1.0):
+        return mu
+
+
+def test_interest_rate_uses_margin_from_config():
+    macro = MacroParams(5.5, 94.0, 6.0, 1.0)
+    assert calculate_interest_rate(macro, ZeroNoise(1), margin=0.08) == pytest.approx(0.135)
+    cfg = toml.load(ROOT / "credit_simulation" / "config" / "config.toml")
+    assert AppSettings(**cfg).loan_parameters.rate_margin == pytest.approx(cfg["loan_parameters"]["rate_margin"])
+
+
+def test_generated_rate_follows_cfg_margin():
+    macro = MacroParams(5.5, 94.0, 6.0, 1.0)
+    cfg = LoanParamsCfg(500000, 50000, 2000000, 36, 12, 60, rate_margin=0.08)
+    loans = generate_loans_for_month(20, 2012, 3, macro, SeasonalParams(1.0, 1.0, None), cfg, ZeroNoise(2), "b1")
+    assert {l["interest_rate"] for l in loans} == {13.5}
 
 
 def make_db(tmp_path, n_months=3):
