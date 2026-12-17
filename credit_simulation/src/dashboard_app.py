@@ -78,12 +78,20 @@ def load_portfolio(conn_str: str) -> tuple[pd.DataFrame, ...]:
 
 
 def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -> list:
-    """Содержимое вкладки NCL: расчёт модуля 3 на тех же данных и окне 2010–2015."""
-    df = ncl.load_facts(create_engine(conn_str, future=True))
-    if df.empty:
-        return [html.P("Нет данных факта. Запустите модули 1 и 2.")]
-    res = ncl.run_ncl(df, start, end)
+    """Содержимое вкладки NCL: таблицы модуля 3 из базы, а если их нет — расчёт на лету."""
+    engine = create_engine(conn_str, future=True)
+    res = ncl.load_results(engine)
+    source = "таблицы ncl_* в базе"
+    if res is None:
+        df = ncl.load_facts(engine)
+        if df.empty:
+            return [html.P("Нет данных факта. Запустите модули 1 и 2.")]
+        res = ncl.run_ncl(df, start, end)
+        source = "расчёт при старте дашборда (модуль NCL не запускался)"
     monthly, annual, p = res["monthly"], res["annual"], res["parameters"]
+    s_ts, e_ts = pd.Timestamp(f"{start}-01"), pd.Timestamp(f"{end}-01")
+    monthly = monthly[monthly["period_month"].between(s_ts, e_ts)]
+    annual = annual[annual["year"].between(s_ts.year, e_ts.year)]
 
     fig_res = px.line(monthly, x="period_month", y=["gross", "reserve"],
                       title="NCL: валовый портфель и резерв ECL")
@@ -113,6 +121,7 @@ def build_ncl_tab(conn_str: str, start: str = "2010-01", end: str = "2015-12") -
     return [
         html.P("Модуль 3: резерв ECL по стадиям IFRS9 (прокси), Cost of Risk = (Δрезерва + списания) / "
                "средний портфель, NCL rate = списания / средний портфель. Методология — спека ncl-cost-of-risk."),
+        html.Small(f"Источник: {source}."),
         html.H4("Годовые показатели"), annual_table,
         dcc.Graph(figure=fig_res), dcc.Graph(figure=fig_cor),
         html.H4(f"Параметры риска (окно {p.window_start} – {p.window_end})"),

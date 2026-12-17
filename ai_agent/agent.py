@@ -74,6 +74,17 @@ class CreditSimulationAgent:
     ### 3. macro_params_log — макро по месяцам
     - year_month (YYYY-MM-01), rate_cbr, employment_rate, unemployment_rate, macro_index, k_macro_calculated, source
 
+    ### 4. ncl_monthly, ncl_annual, ncl_parameters — результаты модуля 3 (NCL / Cost of Risk)
+    Заполняются командой python -m credit_simulation.src.ncl. Доли и ставки — ДОЛИ ЕДИНИЦЫ (0.056 = 5.6%).
+    - ncl_monthly: period_month (ПЕРВОЕ число месяца, YYYY-MM-01), gross (портфель), reserve (резерв ECL),
+      write_offs, recoveries, s3_ead, s3_reserve, new_defaults, new_default_ead, provision_charge,
+      cor_annualized (CoR месяца в годовом выражении), coverage (резерв / портфель), stage2_share, stage3_share,
+      stage3_coverage (резерв Stage 3 / EAD Stage 3)
+    - ncl_annual: year, provision_charge, write_offs, recoveries, avg_gross, new_defaults, new_default_ead,
+      reserve_end, coverage_end, stage3_share_end, stage3_coverage_end, cor (Cost of Risk года), ncl_rate
+    - ncl_parameters: parameter ('pd12' | 'pd_lifetime' | 'recovery' | 'lgd' | 'window_start' | 'window_end'),
+      key (бакет '0'/'1-30'/'31-60'/'61-90', месяц j после дефолта, 'all' или месяц окна), value, observations
+
     ## Определения метрик
     - Дефолт: первое попадание кредита в '90+'; дальше статус 'default' до погашения или списания.
       Первый дефолт кредита — строка с status = 'default' и минимальным MOB.
@@ -84,7 +95,8 @@ class CreditSimulationAgent:
     - Default rate: первые дефолты месяца / кредиты со статусом 'active' в прошлом месяце.
     - Vintage PD 12m: доля кредитов когорты (loan_issue.cohort_month) с первым дефолтом при MOB 0–11.
     - Recovery rate: SUM(recovery_amount) по кредиту / его EAD. LGD = 1 − recovery rate (в данных около 0.6).
-    - Резервы, NCL и Cost of Risk считает модуль 3 (python -m credit_simulation.src.ncl) и пишет в logs/ncl_*.csv; в базе их нет.
+    - Provision charge = резерв_t − резерв_{t−1} + списания_t. Cost of Risk = Σ charge / средний портфель.
+      NCL rate = списания / средний портфель. Готовые значения — в таблицах ncl_* (не пересчитывай их по факту).
 
     ## Период данных
     Выдачи 2010-01 … 2015-12 (кризис 2014–2015). Факт продолжается после 2015 года, пока кредиты не закроются;
@@ -120,6 +132,13 @@ class CreditSimulationAgent:
     FROM (SELECT loan_id, MIN(period_month) AS period_month
           FROM credit_fact_history WHERE status = 'default' GROUP BY loan_id)
     GROUP BY year ORDER BY year;
+    ```
+
+    ### Cost of Risk и NCL rate по годам, %
+    ```sql
+    SELECT year, ROUND(100 * cor, 2) AS cor_pct, ROUND(100 * ncl_rate, 2) AS ncl_rate_pct,
+           ROUND(100 * coverage_end, 2) AS coverage_pct
+    FROM ncl_annual ORDER BY year;
     ```
 
     ## Рекомендации

@@ -20,7 +20,6 @@ langchain-anthropic==0.1.1
 openai==1.7.2
 anthropic==0.18.1
 tiktoken==0.5.2
-chromadb==0.4.22
 
 # Утилиты
 colorama==0.4.6
