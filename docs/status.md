@@ -1,6 +1,6 @@
 # Состояние работ
 
-Обновлено: 2026-12-17. Задачи — [GitHub Issues](https://github.com/iRatG/loan_portfolio/issues), процесс — [CONTRIBUTING.md](../CONTRIBUTING.md).
+Обновлено: 2026-12-18. Задачи — [GitHub Issues](https://github.com/iRatG/loan_portfolio/issues), процесс — [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Коротко
 
@@ -131,6 +131,6 @@ main ← #20 ← #21 ← #28 ← #29 ← #30 ← #31 ← #32 ← #33 ← #37 ←
 
 ## Дальше
 
-1. Когда будет ключ API: положить его в `ai_agent/.env` (не в чат и не в репозиторий), выбрать `LLM_PROVIDER` и запустить `cd ai_agent && python evaluate.py`. Записать точность модели в README.
+1. Точность агента записана в README: заглушка 18/20, эмуляция сильной модели 20/20 (2026-12-17, комментарий в #18). Когда будет ключ API — замер настоящих моделей штатным `cd ai_agent && python evaluate.py`, результат — в README.
 2. По плану аудита ([register.md](audit/register.md)): С3 (#47), У4 (#48), У7 (#49), Н7; повторный аудит после слияния цепочки (пожелание аудитора — агент `math-auditor`).
 3. Второй фактор прогнозной поправки — задача #50: ставка частично отражает рост риска по годам, а тренд нельзя честно продлить в прогноз (design.md change `ncl-robust-beta`).
