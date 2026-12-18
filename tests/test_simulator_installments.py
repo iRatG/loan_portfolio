@@ -122,7 +122,8 @@ def test_tech_delay_visible_only_across_month_end(day, visible):
 
 
 def test_installments_requires_fact_bucket():
-    base = dict(p_cure_by_bucket={}, typical_cure_multiple=1.5, payment_policy_by_bucket={})
+    base = dict(p_cure_by_bucket={"1-30": 0.25, "31-60": 0.15, "61-90": 0.08},
+                typical_cure_multiple=1.5, payment_policy_by_bucket={})
     CollectionsSettings(payment_model="installments", bucket_priority="fact", **base)
     with pytest.raises(Exception):
         CollectionsSettings(payment_model="installments", bucket_priority="max", **base)

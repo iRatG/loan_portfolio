@@ -160,6 +160,18 @@ def test_cure_reduces_balance_and_is_capped():
     assert_money_conserved(rows, 120000)
 
 
+def test_no_cure_in_90plus():
+    """Аудит У4: cure применяется только к intent-бакетам 1-30…61-90; в 90+ сверхплатёж не начисляется."""
+    matrix = {b: {"90+": 1.0} for b in m2.BUCKETS}
+    ctx = make_ctx(matrix, {b: PAY_NONE for b in m2.BUCKETS},
+                   p_cure={"1-30": 1.0, "31-60": 1.0, "61-90": 1.0})
+    rows = run(ctx)
+    r0 = rows[0]
+    assert col(r0, "status") == "default"
+    assert col(r0, "actual_payment") == 0
+    assert_money_conserved(rows, 120000)
+
+
 def test_full_early_repay():
     noise = NoiseSettings(tech_delay_prob=0, tech_delay_days=(3, 7), jump_to_delinquency_prob=0,
                           full_early_repay_prob=1.0, partial_repay_prob=0)

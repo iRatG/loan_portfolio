@@ -23,7 +23,7 @@ payment_model = "installments"    # installments|policy (policy — модель
 bucket_priority = "fact"          # fact|max|intent; для installments только fact
 dpd_mode = "age_oldest"           # age_oldest|cap_to_bucket
 escalation_after_n_missed_principal = 3
-p_cure_by_bucket = {"1-30"=0.25, "31-60"=0.15, "61-90"=0.08, "90+"=0.04}
+p_cure_by_bucket = {"1-30"=0.25, "31-60"=0.15, "61-90"=0.08}
 typical_cure_multiple = 1.5        # множитель от scheduled_payment
 intent_worsen_multiplier_2014_2015 = 1.0  # калибровка: см. openspec change fix-migration-drivers (#11)
 max_worsen_steps_per_month = 1     # не больше одной ступени ухудшения intent-бакета за месяц (0 — без ограничения)
@@ -68,7 +68,7 @@ payment_model = "installments: бакет и дефолт по возрасту 
 bucket_priority = "Итоговый бакет: intent (по матрице), fact (по DPD) или max (худший из двух). Для installments — только fact."
 dpd_mode = "Возраст просрочки: age_oldest — по старейшей неоплаченной сумме; cap_to_bucket — плюс ограничение верхней границей бакета."
 escalation_after_n_missed_principal = "Через N месяцев подряд с непогашенным телом бакет не лучше 30×N дней (0 — выключено). Только для policy."
-p_cure_by_bucket = "Вероятность cure (сверхплатежа в пределах просрочки) по intent-бакету. Только для policy: в installments cure — переход матрицы в лучший бакет."
+p_cure_by_bucket = "Вероятность cure (сверхплатежа в пределах просрочки) по intent-бакету, только бакеты 1-30…61-90. Только для policy: в installments cure — переход матрицы в лучший бакет. В 90+ cure не применяется: сверхплатёж не предотвращает дефолт (аудит У4)."
 typical_cure_multiple = "Размер сверхплатежа cure в аннуитетах (ограничен суммой просрочки)."
 intent_worsen_multiplier_2014_2015 = "Дополнительный множитель вероятностей ухудшения в 2014–2015 (1.0 — без поправки)."
 max_worsen_steps_per_month = "Максимум ступеней ухудшения intent-бакета за месяц (0 — без ограничения)."

@@ -54,6 +54,14 @@ def test_policy_share_above_one_rejected():
         AppSettings(**cfg)
 
 
+def test_cure_90plus_key_rejected():
+    """Аудит У4: cure в 90+ не предотвращает дефолт, ключ отклоняется."""
+    cfg = base_cfg()
+    cfg["collections"]["p_cure_by_bucket"]["90+"] = 0.04
+    with pytest.raises(pydantic.ValidationError, match="p_cure_by_bucket"):
+        AppSettings(**cfg)
+
+
 def test_recovery_curve_length_checked():
     with pytest.raises(pydantic.ValidationError, match="длина"):
         RecoverySettings(write_off_after_months=24, monthly_recovery_curve=[0.03] * 12)

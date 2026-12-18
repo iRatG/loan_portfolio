@@ -35,7 +35,11 @@ class CollectionsSettings(BaseModel):
     @field_validator("p_cure_by_bucket")
     @classmethod
     def cure_probs(cls, v: Dict[str, float]) -> Dict[str, float]:
-        _check_bucket_keys(v, "p_cure_by_bucket")
+        # cure применяется только к intent-бакетам "1-30"…"61-90" (спека loan-lifecycle-simulation,
+        # аудит У4): в "0" cure бессмыслен, в "90+" не предотвращает дефолт
+        want = {"1-30", "31-60", "61-90"}
+        if set(v) != want:
+            raise ValueError(f"p_cure_by_bucket: нужны ровно ключи {sorted(want)}, получено {sorted(v)}")
         for b, p in v.items():
             if not 0.0 <= p <= 1.0:
                 raise ValueError(f"p_cure_by_bucket[{b}] = {p} вне [0, 1]")
